@@ -1,0 +1,18 @@
+{
+  "source": "native/task-helper.c",
+  "language": "C",
+  "subcommands": [
+    "receipt",
+    "journal"
+  ],
+  "compiler": "gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "libsystemd_dev_version": "259",
+  "libsystemd_runtime": "/usr/lib/x86_64-linux-gnu/libsystemd.so.0.45.0",
+  "pid1_version": "systemd 262 (262)",
+  "systemd_pkg_version": "259.5-0ubuntu3.4",
+  "ldd": "linux-vdso.so.1 (0x0000765bb4e59000)\n\tlibsystemd.so.0 => /usr/lib/x86_64-linux-gnu/libsystemd.so.0 (0x0000765bb4c43000)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x0000765bb4a00000)\n\t/lib64/ld-linux-x86-64.so.2 (0x0000765bb4e5b000)",
+  "binary_sha256": "361d9d9e0e9e5955cd67866ba5973771ba57b46f58aa752ccedbc6b68c66e82c",
+  "builtAt": "2026-09-27T06:03:44.682Z",
+  "builtBy_node": "v24.21.0",
+  "note": "one short-lived C binary with two fixed subcommands; no resident daemon; no interpreter dependency (PATH/shebang 无关)"
+}

@@ -1,0 +1,24 @@
+{
+  "name": "vcptoolkit-systemd262",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VCP 内核 · 7 工具 · systemd 262",
+  "main": "VCPToolkit.js",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "check": "node scripts/check-delivery.cjs",
+    "test:contract": "TOOLKIT_CANDIDATE=\"$PWD\" node scripts/run-tests.cjs docs/history/阶段一验收包/contract.test.cjs",
+    "test": "node scripts/run-tests.cjs tests/*.test.cjs tests/repair/*.test.cjs",
+    "test:all": "node scripts/run-tests.cjs \"tests/**/*.test.cjs\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "better-sqlite3": "^12.4.1",
+    "dbus-next": "^0.10.2",
+    "fs-ext": "^2.1.1"
+  }
+}

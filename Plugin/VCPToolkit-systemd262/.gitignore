@@ -1,0 +1,12 @@
+# 本机依赖与运行账本：留在原位，不纳入源码交付。迁移现有任务须另行停机备份 state。
+/node_modules/
+/state/
+/dist/
+*.log
+.DS_Store
+
+# 本人专用源码交付：显式保留私人配置及当前运行必需的原生分发文件。
+# helper 未附源码，不能将二进制当作可随时重建的临时产物。
+!/config.env
+!/native/rg
+!/native/vcp-task-helper

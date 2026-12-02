@@ -1,0 +1,6 @@
+{
+  "name": "vcptoolkit-stage1-skeleton",
+  "private": true,
+  "type": "commonjs",
+  "description": "Interface skeleton only; run external contract.test.cjs with TOOLKIT_CANDIDATE. Do not overwrite the plugin package.json."
+}

@@ -1,0 +1,49 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "VCPToolkit-systemd262",
+  "version": "0.1.0",
+  "displayName": "VCP 内核 · 7 工具 · systemd 262",
+  "description": "原生 direct 直连内核，内置 Cgroups v2 物理隔离与 D-Bus 注入。替代旧版 LinuxShellExecutor。",
+  "author": "VCP Team & Nova",
+  "pluginType": "hybridservice",
+  "requiresAdmin": false,
+  "entryPoint": {
+    "type": "nodejs",
+    "script": "VCPToolkit.js",
+    "command": "node VCPToolkit.js"
+  },
+  "communication": {
+    "protocol": "direct",
+    "timeout": 120000
+  },
+  "dependencies": {
+    "npm": []
+  },
+  "configSchema": {
+    "taskController.enabled": "boolean",
+    "taskController.dataDir": "string",
+    "taskController.installId": "string",
+    "taskController.helperPath": "string",
+    "taskController.helperReceiptDir": "string",
+    "taskController.unitPrefix": "string",
+    "taskController.memoryMaxBytes": "string",
+    "taskController.cpuPercent": "string",
+    "taskController.slice": "string",
+    "taskController.retentionDays": "string",
+    "taskController.requestRetentionDays": "string",
+    "taskController.expirySweepIntervalMs": "string",
+    "budget.maxBytes": "string",
+    "budget.maxLines": "string"
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "VCPToolkit-systemd262",
+        "description": "VCP 内核 · 7 工具 · systemd 262（参数全平铺于根级，tool 必填；Shell 故障 DEPENDENCY_UNAVAILABLE 不影响文件与 Search）。\n\n【路由 (tool)】\n- ShellRun(requestId, command; cwd, timeout, background): 执行命令；timeout(默认30s)仅控本次等待不杀进程；ShellRun 请显式提供 requestId。\n- ShellAwait(handle|requestId; cursor, timeout): 业务命令层只读续读/对账，handle 与 requestId 二选一；后台托管任务无需你轮询。\n- ShellKill(handle): 请求终止任务；仅 termination=confirmed 或 already_terminal 可判已停，超时不补发。\n- ReadFile(path | paths; offset, limit, expectedHash): 原子读(单文件或 1..20 项 paths 批量，禁混传)；超量按 nextAction.args 串行续页；出现 unpinned:true 表本次跳行读未锁版本；超 256MB/伪文件降级 ShellRun 流式读。\n- WriteFile(path, content | files; overwrite): 原子写(单文件或 1..50 项 files 批量，禁混传)；写后框架回读验证，无需再 ReadFile。\n- EditFile(path, edits): 精准编辑（直接省略 expectedHash，由宿主自动托管；oldText 须全局唯一，遇 CONFLICT 重读再改）。\n- Search(pattern; path, literal, ignoreCase, glob, context, limit): 优先 literal:true；命中文件哈希由宿主静默入账，仅未入账项在 evidence[] 标出 reason。\n\n【硬红线】\n1. 续接：仅 nextAction.kind=await/reread 时原样调 nextAction；needs_operator 或 requestExpired=true 必须停止自动动作交人工。\n2. 对账：commitState=unknown 时仅凭原 requestId/handle 调 ShellAwait，禁止重发 ShellRun 或换新键重跑。\n3. 写盘：mutation.state=unknown、committed && verified=false 或无回执时，禁止自动重试、覆盖或回滚，交人工核验。\n\n【示例】\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」VCPToolkit-systemd262「末」,\ntool:「始」ShellRun「末」,\nrequestId:「始」req-2026-0001「末」,\ncommand:「始」npm install「末」\n<<<[END_TOOL_REQUEST]>>>\n\n[===vcp_fold: 0.35 ::desc: ShellRun ShellAwait ShellKill 命令执行 后台任务 进程终止 续读 对账 cursor requestId handle 退出码 信号 终态===]\n【Shell 参数与终态口径】\n- requestId: [ShellRun | ShellAwait] 去重/恢复键，^[A-Za-z0-9._:-]{1,128}$；同 requestId+同命令/cwd/策略复用原任务，异指纹返 CONFLICT，不重发。\n- cwd: string // [ShellRun] 绝对路径不含 ..；timeout: 整数秒(<=0 仅快照)；background: boolean(true 跳过初次等待)。\n- cursor: [ShellAwait] 原样传 nextAction.args.cursor；缺省不自动续接。handle 缺失时保留原 requestId 查询，不伪造。\n- 终态与完整：task.state=succeeded 判命令成功；task.complete 仅表终态，meta.complete 表示本次结果完整性（受理或输出未读尽时为 false）。\n- 归因：data.exitCode/data.signal 为精确终止事实（如 127 不重试）；data.cause 仅成功且读尽为 null，字段缺失不等于 null。\n- 取消与边界：ShellKill 返回 CANCELLED 不等于物理已停，超时不补发，已终态幂等(already_terminal)；后台任务由控制器自主对账，不需要 Agent 充当定时器；日志不承诺无限历史保真。\n\n[===vcp_fold: 0.35 ::desc: ReadFile WriteFile EditFile 文件读取 写入 批量写 编辑 哈希 expectedHash 分页 offset limit 覆盖 原子写===]\n【文件工具细则】\n- path: 相对路径按 VCP_TOOLKIT_CWD 解析（不受 ShellRun cd 影响）；非 UTF-8 或含 NUL 返 UNSUPPORTED_CONTENT。\n- ReadFile: offset(1-based)/limit；paths 为 Array<string|{path,offset?,limit?,expectedHash?}>|string(1..20 项，共享单次正文预算，单项失败不丢其余项)；超量看 canReadWhole/pagesNeeded/pageOffsets，预算为单次正文预算（不是模型剩余窗口），严禁同文件并发分页（不同文件可并发）；续页原样用 nextAction.args（含 expectedHash 版本绑定续页，保证同一版本）。\n- WriteFile: 自动建父目录；overwrite 默认 false(仅新建)；files 为 Array<{path,content,overwrite?}>|string(1..50 项)，任一项失败即 fail-fast 并返回已完成摘要。\n- EditFile: 常规调用直接省略 expectedHash（由宿主隐式账本托管）；显式透传时执行时必须为完整 64 位十六进制 SHA-256 expectedHash（来自 ReadFile [FILE_HASH] 或 Search evidence[].sha256），edits 为 Array<{oldText,newText}>|string；异码返 CONFLICT 不自动刷新 hash。对外部非协作写入者不承诺线性化 CAS。\n\n[===vcp_fold: 0.35 ::desc: Search 代码搜索 查找 检索 rg ripgrep 正则 literal glob context 匹配 evidence sha256 降级===]\n【Search 细则】\n- pattern(必填)、literal(优先 true 避转义)、ignoreCase、limit(1..10000 正整数)。\n- glob: string // 文件过滤（下推 rg --glob；native 降级仅支持 *.ext 等简单形态）。\n- context: number // 匹配上下文行数（下推 rg -C；非负整数，默认 0）。\n- 降级与证据：自带 rg 不可用时降级 native（backend=\"native\", degraded=true, degradedReasons=[...], partialReason=\"degraded\"）；data.evidence[] 含命中文件全文 sha256 与 versioned，versioned=false 时看 reason。",
+        "parameters": {
+          "tool": "string"
+        }
+      }
+    ]
+  }
+}
