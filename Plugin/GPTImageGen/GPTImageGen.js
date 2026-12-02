@@ -25,7 +25,7 @@ import { URL, fileURLToPath } from 'url';
 // ============================================================
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
-const OPENAI_BASE_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com').replace(/\/+$/, '');
+const OPENAI_BASE_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com').trim();
 const GPT_IMAGE_MODEL = process.env.GPT_IMAGE_MODEL || 'gpt-image-2';
 const DEFAULT_SIZE = process.env.DEFAULT_SIZE || '1024x1024';
 const DEFAULT_QUALITY = process.env.DEFAULT_QUALITY || 'auto';
@@ -61,8 +61,16 @@ const SERVER_PORT = process.env.SERVER_PORT || '5000';
 const IMAGESERVER_IMAGE_KEY = process.env.IMAGESERVER_IMAGE_KEY || '';
 const VAR_HTTP_URL = process.env.VarHttpUrl || 'http://localhost';
 // 与 ZImageTurboGen / AgnesGen 一致：USE_PUBLIC_URL=true 时返回 VarHttpsUrl 公网地址（不带端口）
-const USE_PUBLIC_URL = process.env.USE_PUBLIC_URL === 'true' || process.env.USE_PUBLIC_URL === '1';
-const VAR_HTTPS_URL = process.env.VarHttpsUrl || VAR_HTTP_URL;
+const USE_PUBLIC_URL = ['true', '1'].includes(String(process.env.USE_PUBLIC_URL || 'false').trim().toLowerCase());
+const VAR_HTTPS_URL = process.env.VarHttpsUrl || '';
+
+function buildServerBaseUrl() {
+    if (USE_PUBLIC_URL) {
+        return String(VAR_HTTPS_URL || VAR_HTTP_URL || '').trim().replace(/\/+$/, '');
+    }
+    const localBase = String(VAR_HTTP_URL || '').trim().replace(/\/+$/, '');
+    return SERVER_PORT ? `${localBase}:${SERVER_PORT}` : localBase;
+}
 
 // ============================================================
 // 工具函数
@@ -653,19 +661,12 @@ function parseApiResponse(response) {
     }
 }
 
-function buildImageGenerationUrls() {
-    const normalizedBase = OPENAI_BASE_URL.replace(/\/+$/, '');
-    const urls = [];
-
-    // 标准 OpenAI 兼容写法
-    urls.push(`${normalizedBase}/v1/images/generations`);
-
-    // 某些兼容渠道直接把文生图挂在 /v1/images
-    if (!/\/v1\/images$/i.test(normalizedBase)) {
-        urls.push(`${normalizedBase}/v1/images`);
-    }
-
-    return [...new Set(urls)];
+function buildApiUrl(endpoint) {
+    const url = new URL(OPENAI_BASE_URL);
+    const basePath = url.pathname.replace(/\/+$/, '');
+    const versionedPath = /\/v1$/i.test(basePath) ? basePath : `${basePath}/v1`;
+    url.pathname = `${versionedPath}/${endpoint}`;
+    return url.toString();
 }
 
 /**
@@ -689,8 +690,7 @@ function shouldFallbackToChatCompletions(error) {
  * @returns {Promise<object>} 标准化的图像 API 响应体（与 images/generations 格式一致）
  */
 async function callImageAPIViaChatCompletions(params) {
-    const normalizedBase = OPENAI_BASE_URL.replace(/\/+$/, '');
-    const apiUrl = `${normalizedBase}/v1/chat/completions`;
+    const apiUrl = buildApiUrl('chat/completions');
 
     debugLog('Chat Completions mode: using', apiUrl);
 
@@ -916,7 +916,7 @@ async function callImageAPI(params) {
         return await callImageAPIViaChatCompletions(params);
     }
 
-    const apiUrls = buildImageGenerationUrls();
+    const apiUrls = ['images/generations', 'images'].map(buildApiUrl);
 
     const requestBody = {
         model: GPT_IMAGE_MODEL,
@@ -1052,7 +1052,7 @@ function parseDataURI(dataURI) {
  * @returns {Promise<object>} API 响应体
  */
 async function callEditAPI(params) {
-    const apiUrl = `${OPENAI_BASE_URL}/v1/images/edits`;
+    const apiUrl = buildApiUrl('images/edits');
     const boundary = `----VCPBoundary${crypto.randomUUID().replace(/-/g, '')}`;
 
     debugLog('Edit API Request URL:', apiUrl);
@@ -1132,9 +1132,7 @@ function saveImageToLocal(imageBuffer, index = 0, contentType = '') {
     // 构建可访问的 HTTP URL
     const relativeServerPath = `gptimagegen/${fileName}`;
     const serverPath = `image/gptimagegen/${fileName}`;
-    const accessibleUrl = USE_PUBLIC_URL
-        ? `${VAR_HTTPS_URL}/pw=${IMAGESERVER_IMAGE_KEY}/images/${relativeServerPath}`
-        : `${VAR_HTTP_URL}:${SERVER_PORT}/pw=${IMAGESERVER_IMAGE_KEY}/images/${relativeServerPath}`;
+    const accessibleUrl = `${buildServerBaseUrl()}/pw=${IMAGESERVER_IMAGE_KEY}/images/${relativeServerPath}`;
 
     return {
         localPath,

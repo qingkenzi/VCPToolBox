@@ -252,7 +252,9 @@ class RAGDiaryPlugin {
         // 🧊 注入冷知识库管理器（用于 [[xx知识库]] / 《《xx知识库》》 占位符）
         if (dependencies.tdbKnowledgeManager) {
             this.tdbProcessor.setTdbKnowledgeManager(dependencies.tdbKnowledgeManager);
-            console.log('[RAGDiaryPlugin] 🧊 TDBKnowledgeManager 依赖已注入，冷知识库占位符已启用。');
+            console.log(dependencies.tdbKnowledgeManager.initialized
+                ? '[RAGDiaryPlugin] 🧊 冷知识库已就绪，占位符可用。'
+                : '[RAGDiaryPlugin] 🧊 已接入冷知识库管理器；冷库初始化完成后占位符才可用。');
         } else {
             console.log('[RAGDiaryPlugin] 未注入 TDBKnowledgeManager，[[xx知识库]] 占位符将不可用。');
         }
@@ -1325,7 +1327,7 @@ class RAGDiaryPlugin {
                     const mods = m[2] ?? m[4] ?? '';
                     if (typeof this._evaluateRoleValve === 'function' && !this._evaluateRoleValve(mods, messages)) continue;
                     hasVectorDiaryPlaceholder = true;
-                    if (isAIMemoLicensed && /::AIMemo(\+)?(?::[\w-]+)?/i.test(mods)) continue;
+                    if (isAIMemoLicensed && this._parseAIMemoModifier(mods).matched) continue;
                     const isGrp = /::Group(?=\s*(?:$|::|:))/i.test(mods);
                     riverDiaryUseGroupFlags.add(isGrp);
                 }
@@ -1858,10 +1860,10 @@ class RAGDiaryPlugin {
             if (aggregateInfo.isAggregate) {
                 // --- 聚合模式 ---
                 // 核心逻辑：只有在许可证存在的情况下，::AIMemo / ::AIMemo+ 才生效
-                const aiMemoMatch = modifiers.match(/::AIMemo(\+)?(?::([\w-]+))?/);
-                const shouldUseAIMemo = isAIMemoLicensed && !!aiMemoMatch;
-                const isAIMemoPlus = shouldUseAIMemo && !!(aiMemoMatch && aiMemoMatch[1]);
-                const presetName = aiMemoMatch ? aiMemoMatch[2] : null;
+                const aiMemoInfo = this._parseAIMemoModifier(modifiers);
+                const shouldUseAIMemo = isAIMemoLicensed && aiMemoInfo.matched;
+                const isAIMemoPlus = shouldUseAIMemo && aiMemoInfo.isPlus;
+                const presetName = aiMemoInfo.presetName;
 
                 // 🌟 V4.2: RoleValve 检查
                 if (!this._evaluateRoleValve(modifiers, messages)) {
@@ -1919,10 +1921,10 @@ class RAGDiaryPlugin {
             processedDiaries.add(dbName);
 
             // 核心逻辑：只有在许可证存在的情况下，::AIMemo / ::AIMemo+ 才生效
-            const aiMemoMatch = modifiers.match(/::AIMemo(\+)?(?::([\w-]+))?/);
-            const shouldUseAIMemo = isAIMemoLicensed && !!aiMemoMatch;
-            const isAIMemoPlus = shouldUseAIMemo && !!(aiMemoMatch && aiMemoMatch[1]);
-            const presetName = aiMemoMatch ? aiMemoMatch[2] : null;
+            const aiMemoInfo = this._parseAIMemoModifier(modifiers);
+            const shouldUseAIMemo = isAIMemoLicensed && aiMemoInfo.matched;
+            const isAIMemoPlus = shouldUseAIMemo && aiMemoInfo.isPlus;
+            const presetName = aiMemoInfo.presetName;
 
             // 🌟 V4.2: RoleValve 检查
             if (!this._evaluateRoleValve(modifiers, messages)) {
@@ -2088,10 +2090,10 @@ class RAGDiaryPlugin {
                         console.log(`[RAGDiaryPlugin] 🌟 《《》》聚合模式: 通过阈值 (${maxSimilarity.toFixed(4)} >= ${Math.max(avgThreshold, truncateThreshold).toFixed(4)})，开始检索...`);
 
                         // AIMemo 检查
-                        const aiMemoMatch = modifiers.match(/::AIMemo(\+)?(?::([\w-]+))?/);
-                        const shouldUseAIMemo = isAIMemoLicensed && !!aiMemoMatch;
-                        const isAIMemoPlus = shouldUseAIMemo && !!(aiMemoMatch && aiMemoMatch[1]);
-                        const presetName = aiMemoMatch ? aiMemoMatch[2] : null;
+                        const aiMemoInfo = this._parseAIMemoModifier(modifiers);
+                        const shouldUseAIMemo = isAIMemoLicensed && aiMemoInfo.matched;
+                        const isAIMemoPlus = shouldUseAIMemo && aiMemoInfo.isPlus;
+                        const presetName = aiMemoInfo.presetName;
 
                         if (shouldUseAIMemo) {
                             console.log(`[RAGDiaryPlugin] 🌟 《《》》聚合AIMemo${isAIMemoPlus ? '+' : ''}模式: ${aggregateInfo.diaryNames.join(', ')}${presetName ? ` (预设: ${presetName})` : ''}`);
@@ -2178,10 +2180,10 @@ class RAGDiaryPlugin {
 
                     if (finalSimilarity >= localThreshold && finalSimilarity >= truncateThreshold) {
                         // 核心逻辑：只有在许可证存在的情况下，::AIMemo / ::AIMemo+ 才生效
-                        const aiMemoMatch = modifiers.match(/::AIMemo(\+)?(?::([\w-]+))?/);
-                        const shouldUseAIMemo = isAIMemoLicensed && !!aiMemoMatch;
-                        const isAIMemoPlus = shouldUseAIMemo && !!(aiMemoMatch && aiMemoMatch[1]);
-                        const presetName = aiMemoMatch ? aiMemoMatch[2] : null;
+                        const aiMemoInfo = this._parseAIMemoModifier(modifiers);
+                        const shouldUseAIMemo = isAIMemoLicensed && aiMemoInfo.matched;
+                        const isAIMemoPlus = shouldUseAIMemo && aiMemoInfo.isPlus;
+                        const presetName = aiMemoInfo.presetName;
 
                         // 🌟 V4.2: RoleValve 检查
                         if (!this._evaluateRoleValve(modifiers, messages)) {
@@ -2495,8 +2497,35 @@ class RAGDiaryPlugin {
         };
     }
 
+    _parseAIMemoModifier(modifiers = '') {
+        if (!modifiers || typeof modifiers !== 'string') {
+            return { matched: false, isPlus: false, presetName: null };
+        }
+        const match = modifiers.match(
+            /::AIMemo(\+)?(?::([A-Za-z_][\w-]*|[1-9]\d*(?=$|::|:\d)))?/i
+        );
+        if (!match) {
+            return { matched: false, isPlus: false, presetName: null };
+        }
+        return {
+            matched: true,
+            isPlus: Boolean(match[1]),
+            presetName: match[2] || null
+        };
+    }
+
+    _stripAIMemoModifier(modifiers = '') {
+        if (!modifiers || typeof modifiers !== 'string') return '';
+        return modifiers.replace(
+            /::AIMemo\+?(?::(?:[A-Za-z_][\w-]*|[1-9]\d*(?=$|::|:\d)))?/gi,
+            ''
+        );
+    }
+
     _extractKMultiplier(modifiers) {
-        const kMultiplierMatch = modifiers.match(/:(\d+\.?\d*)/);
+        if (!modifiers || typeof modifiers !== 'string') return 1.0;
+        const stripped = this._stripAIMemoModifier(modifiers);
+        const kMultiplierMatch = stripped.match(/(?:^|[^:]):(\d+\.?\d*)(?=$|::)/);
         return kMultiplierMatch ? parseFloat(kMultiplierMatch[1]) : 1.0;
     }
 
@@ -2581,7 +2610,7 @@ class RAGDiaryPlugin {
             if (seenRequestKeys.has(requestKey)) continue;
             seenRequestKeys.add(requestKey);
 
-            const cleanedModifiers = (req.modifiers || '').replace(/::AIMemo\+?(?::[\w-]+)?/g, '');
+            const cleanedModifiers = this._stripAIMemoModifier(req.modifiers || '');
 
             try {
                 const rawResults = await this._processRAGPlaceholder({
@@ -2734,7 +2763,7 @@ class RAGDiaryPlugin {
 
     /**
      * 刷新一个RAG区块
-     * @param {object} metadata - 从HTML注释中解析出的元数据 {dbName, modifiers, k}
+     * @param {object} metadata - 从HTML注释中解析出的元数据 {dbName, modifiers, k}，k 为最终召回配额
      * @param {object} contextData - 包含最新上下文的对象 { lastAiMessage, toolResultsText }
      * @param {string} originalUserQuery - 从 chatCompletionHandler 回溯找到的真实用户查询
      * @returns {Promise<string>} 返回完整的、带有新元数据的新区块文本
@@ -2805,16 +2834,18 @@ class RAGDiaryPlugin {
             : (metadata.virtualIndex && typeof metadata.dbName === 'string'
                 ? metadata.dbName.split('|').map(name => name.trim()).filter(Boolean)
                 : metadata.dbName);
+        const storedK = Number(metadata.k);
+        const refreshK = Number.isSafeInteger(storedK) && storedK > 0 ? storedK : 5;
         const refreshedContent = await this._processRAGPlaceholder({
             dbName: refreshDbScope,
             modifiers: metadata.modifiers,
-            // 联合区块（含旧元数据）的 k 已是最终配额，刷新不能再次缩放。
-            kMultiplierApplied: metadata.kMultiplierApplied === true || metadata.virtualIndex === true,
+            // 区块保存的是最终 K，旧版单本区块即使没有标记也不能再次缩放。
+            kMultiplierApplied: true,
             queryVector: queryVector, // ✅ 使用加权后的向量
             userContent: combinedSanitizedContext, // ✅ 使用组合后的上下文进行内容处理
             aiContent: null,
             combinedQueryForDisplay: combinedSanitizedContext, // ✅ 使用组合后的上下文进行显示
-            dynamicK: metadata.k || 5,
+            dynamicK: refreshK,
             timeRanges: this.timeParser.parse(combinedSanitizedContext), // ✅ 基于组合后的上下文重新解析时间
         });
 
@@ -2974,7 +3005,7 @@ class RAGDiaryPlugin {
             dbName: dbScopeKey,
             diaryNames: isVirtualIndex ? diaryNames : undefined,
             virtualIndex: isVirtualIndex || undefined,
-            kMultiplierApplied: kMultiplierApplied || undefined,
+            kMultiplierApplied: true, // 元数据中的 k 始终是已应用倍率的最终配额
             modifiers: modifiers,
             k: finalK,
             engine: useRiverMemo ? 'RiverMemo V5' : '双曲 ANN',

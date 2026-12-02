@@ -6,6 +6,7 @@ const PROJECT_BASE_PATH = process.env.PROJECT_BASE_PATH || path.join(__dirname, 
 const SERVER_PORT = process.env.SERVER_PORT || process.env.PORT || '';
 const IMAGESERVER_IMAGE_KEY = process.env.IMAGESERVER_IMAGE_KEY || '';
 const VAR_HTTP_URL = process.env.VarHttpUrl || process.env.VAR_HTTP_URL || 'http://127.0.0.1';
+const VAR_HTTPS_URL = process.env.VarHttpsUrl || process.env.VAR_HTTPS_URL || '';
 
 const DEFAULT_OPTIONS = Object.freeze({
   migrateMultimodal: true,
@@ -85,10 +86,21 @@ function getImageExtension(mimeType) {
 
 function buildImageUrl(relativePath) {
   const normalizedRelativePath = String(relativePath || '').replace(/\\/g, '/');
-  if (!SERVER_PORT || !IMAGESERVER_IMAGE_KEY) {
+  const imageKey = process.env.IMAGESERVER_IMAGE_KEY || IMAGESERVER_IMAGE_KEY;
+  if (!imageKey) {
     return `image/${normalizedRelativePath}`;
   }
-  return `${VAR_HTTP_URL}:${SERVER_PORT}/pw=${IMAGESERVER_IMAGE_KEY}/images/${normalizedRelativePath}`;
+  const usePublicUrl = ['true', '1'].includes(String(process.env.USE_PUBLIC_URL || 'false').trim().toLowerCase());
+  const httpBase = String(process.env.VarHttpUrl ?? process.env.VAR_HTTP_URL ?? VAR_HTTP_URL ?? '').trim().replace(/\/+$/, '');
+  const httpsBase = String(process.env.VarHttpsUrl ?? process.env.VAR_HTTPS_URL ?? VAR_HTTPS_URL ?? '').trim().replace(/\/+$/, '');
+  const port = process.env.SERVER_PORT || process.env.PORT || SERVER_PORT;
+  const serverBaseUrl = usePublicUrl
+    ? (httpsBase || httpBase)
+    : (port && httpBase ? `${httpBase}:${port}` : '');
+  if (!serverBaseUrl) {
+    return `image/${normalizedRelativePath}`;
+  }
+  return `${serverBaseUrl}/pw=${imageKey}/images/${normalizedRelativePath}`;
 }
 
 function persistDataImage(dataUri, recordId, index) {
@@ -276,13 +288,11 @@ function formatRecordBrief(record, index, options) {
   return lines.join('\n');
 }
 
-function formatRecordDetail(record, options) {
+function formatRecordDetailBody(record, options, { headingPrefix = '##', includeAssetsWhenEmpty = true, includeGuidance = true } = {}) {
   const summary = summarizeRecord(record, options);
   const assets = record.__migratedAssets || [];
   const lines = [
-    '# 工具调用记录详情',
-    '',
-    '## 基本信息',
+    `${headingPrefix} 基本信息`,
     `- 记录ID: ${record.id}`,
     `- 工具: ${record.toolName || 'UnknownTool'}`,
     `- 状态: ${record.status || 'unknown'}`,
@@ -295,33 +305,51 @@ function formatRecordDetail(record, options) {
     `- 耗时: ${record.durationMs ?? '未知'}ms`,
     `- 多模态: ${record.hasMultimodal || assets.length > 0 ? '是' : '否'}`,
     '',
-    '## 返回摘要',
-    truncateText(summary, options.maxTextChars),
+    `${headingPrefix} 返回摘要`,
+    truncateText(summary, options.maxTextChars)
+  ];
+
+  if (includeAssetsWhenEmpty || assets.length > 0) {
+    lines.push('', `${headingPrefix} 多模态资源`, formatAssetSection(assets));
+  }
+
+  lines.push(
     '',
-    '## 多模态资源',
-    formatAssetSection(assets),
-    '',
-    '## 调用参数摘要',
+    `${headingPrefix} 调用参数摘要`,
     '```json',
     safeJsonStringify(record.callContent, options.maxJsonChars),
     '```',
     '',
-    '## 返回结构摘要',
+    `${headingPrefix} 返回结构摘要`,
     '```json',
     safeJsonStringify(record.returnContent, options.maxJsonChars),
     '```'
-  ];
+  );
 
   if (record.errorText) {
-    lines.push('', '## 错误信息', truncateText(record.errorText, options.maxTextChars));
+    lines.push('', `${headingPrefix} 错误信息`, truncateText(record.errorText, options.maxTextChars));
   }
 
   if (options.includeRaw) {
-    lines.push('', '## 原始记录', '```json', safeJsonStringify(record, options.maxJsonChars), '```');
+    lines.push('', `${headingPrefix} 原始记录`, '```json', safeJsonStringify(record, options.maxJsonChars), '```');
   }
 
-  lines.push('', '请优先使用上方“返回摘要”和“多模态资源”回答用户；不要复述被截断的原始 JSON。');
+  if (includeGuidance) {
+    lines.push('', '请优先使用上方“返回摘要”和“多模态资源”回答用户；不要复述被截断的原始 JSON。');
+  }
   return lines.join('\n');
+}
+
+function formatRecordDetail(record, options) {
+  return [
+    '# 工具调用记录详情',
+    '',
+    formatRecordDetailBody(record, options, {
+      headingPrefix: '##',
+      includeAssetsWhenEmpty: true,
+      includeGuidance: true
+    })
+  ].join('\n');
 }
 
 function formatQueryReport(result, query = {}, rawOptions = {}) {
@@ -385,8 +413,54 @@ function formatDetailReport(record, rawOptions = {}) {
   };
 }
 
+function formatBatchDetailReport(records = [], meta = {}, rawOptions = {}) {
+  const options = normalizeOptions(rawOptions);
+  const requestedIds = Array.isArray(meta.requestedIds) ? meta.requestedIds : [];
+  const missingIds = Array.isArray(meta.missingIds) ? meta.missingIds : [];
+  const preparedRecords = (Array.isArray(records) ? records : []).map(record => prepareRecord(record, options));
+  const allAssets = preparedRecords.flatMap(record => record.__migratedAssets || []);
+
+  const lines = [
+    '# 工具调用记录批量详情',
+    '',
+    `- 请求记录数: ${requestedIds.length || (preparedRecords.length + missingIds.length)}`,
+    `- 命中记录: ${preparedRecords.length}`,
+    `- 已迁移多模态资源: ${allAssets.length}`
+  ];
+
+  if (missingIds.length > 0) {
+    lines.push(`- 未找到记录ID (${missingIds.length}): ${missingIds.join(', ')}`);
+  }
+
+  if (preparedRecords.length === 0) {
+    lines.push('', '未找到任何匹配的工具调用记录。');
+  } else {
+    preparedRecords.forEach((record, index) => {
+      lines.push(
+        '',
+        `## 记录 ${index + 1}/${preparedRecords.length}: ${record.toolName || 'UnknownTool'} (${record.id})`,
+        '',
+        formatRecordDetailBody(record, options, {
+          headingPrefix: '###',
+          includeAssetsWhenEmpty: false,
+          includeGuidance: false
+        })
+      );
+    });
+    lines.push('', '请优先使用上方各条目的“返回摘要”和“多模态资源”回答用户；不要复述被截断的原始 JSON。');
+  }
+
+  return {
+    markdown: lines.join('\n').trim(),
+    records: preparedRecords,
+    missingIds,
+    assets: allAssets
+  };
+}
+
 module.exports = {
   formatQueryReport,
   formatDetailReport,
+  formatBatchDetailReport,
   normalizeOptions
 };
