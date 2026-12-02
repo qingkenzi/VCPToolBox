@@ -1,0 +1,27 @@
+# VCPToolkit-systemd262
+
+- `tool_name`: VCPToolkit-systemd262；参数全平铺于 `TOOL_REQUEST` 根级（禁嵌套 `args`/`params`），`tool` 必填。
+- Shell 故障（`DEPENDENCY_UNAVAILABLE`）不影响文件与 `Search` 工具。
+
+## 1. 工具路由 (`tool`)
+- `ShellRun(requestId, command; cwd, timeout, background)`: 执行 Bash；`requestId` 必填（同键同指纹复用，异指纹 `CONFLICT`）；`timeout`(默认30s)仅控等待不杀进程；`cwd` 须为不含 `..` 的绝对路径。
+- `ShellAwait(handle | requestId; cursor, timeout)`: 续读/对账，`handle` 与 `requestId` 二选一；续读原样传 `nextAction.args`；后台任务无需轮询。
+- `ShellKill(handle)`: 请求终止；仅 `termination=confirmed` 或 `already_terminal` 可判已停，超时不补发。
+- `ReadFile(path | paths; offset, limit, expectedHash)`: 原子读（单文件或 `paths` 1..20 项批量，禁混传）；相对路径按 `VCP_TOOLKIT_CWD` 解析；超量按 `nextAction.args` 串行续页（可并发不同文件，禁并发同文件分页）；出现 `unpinned:true` 表本次跳行读未锁版本；超 256MB/伪文件降级 `ShellRun` 流式读。
+- `WriteFile(path, content | files; overwrite)`: 原子写（自动建父目录；单文件或 `files` 1..50 项批量，禁混传）；`overwrite` 默认 `false`（仅新建）；写后已回读验真，无需再 `ReadFile`。
+- `EditFile(path, edits)`: 精准编辑；直接省略 `expectedHash`（由宿主隐式账本自动托管，`oldText` 须全局唯一）；遇 `CONFLICT` 先 `ReadFile` 再改。
+- `Search(pattern; path, literal, ignoreCase, glob, context, limit)`: 优先 `literal:true`；`limit` 限 `1..10000`；`degraded=true` 结果可能不完备；命中文件哈希由宿主静默入账（仅未入账项在 `evidence[]` 标出 `reason`）。
+
+## 2. 硬红线
+- 续接：仅 `nextAction.kind=await|reread` 原样调 `nextAction`，禁自造；`needs_operator` 或 `requestExpired=true` 立即停手交人工。
+- 终态：无 `error` 且无 `nextAction` 且 `exitCode=0` 即判终态成功（仅未读尽/后台态出现 `meta.complete=false` 与 `task.state`）；依 `exitCode`/`signal`/`cause` 择策（如 127 不重试），勿将缺失或 `unknown` 当可重跑错误。
+- 对账：`commitState=unknown` 仅凭原 `requestId`/`handle` 调 `ShellAwait`，禁重发 `ShellRun` 或换新键。
+- 写盘：`mutation.state=unknown`、`committed && verified=false` 或无回执时，禁自动重试、覆盖或回滚，交人工核验。
+## 3. 调用示例
+
+<<<[TOOL_REQUEST]>>>
+tool_name:「始」VCPToolkit-systemd262「末」,
+tool:「始」ShellRun「末」,
+requestId:「始」req-2026-0001「末」,
+command:「始」npm install「末」
+<<<[END_TOOL_REQUEST]>>>

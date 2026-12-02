@@ -169,6 +169,7 @@ function initDb() {
 function startWatcher() {
   if (watcher) return;
   watcher = chokidar.watch(CONFIG_PATH, {
+    persistent: false,
     ignoreInitial: true,
     awaitWriteFinish: { stabilityThreshold: 200, pollInterval: 50 }
   });

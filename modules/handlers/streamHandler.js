@@ -110,6 +110,8 @@ class StreamHandler {
     );
     const reasoningTag = normalizeReasoningTag(reasoningToContentTag);
     const id = originalBody.requestId || originalBody.messageId;
+    const rawSessionId = req?.headers?.['x-vcp-session-id'] || null;
+    const sessionId = typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : null;
 
     const waitForHandoff = async () => {
       console.log(`[Handoff] WAITING: requestId=${id}. 工具回执已发送；因 ready 暂缓下一轮上游 AI 请求，等待 Interrupt 或 cancel（最多2秒），尚未向 AI 派发。`);
@@ -938,7 +940,7 @@ class StreamHandler {
       // 执行 Archery 调用
       const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
-          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop);
+          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, { sessionId });
           const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
           if (isError) {
@@ -954,7 +956,7 @@ class StreamHandler {
 
           const forceThisOne = !shouldShowVCP && toolCall.markHistory;
           if ((shouldShowVCP || forceThisOne) && !res.writableEnded && (isError || forceThisOne)) {
-            const text = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
+            const text = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.vcpInfoPayload || result.raw || result.error, abortController);
             if (text) visibleToolResults.push(text);
           }
           return { tool: toolCall, result: result.content };
@@ -1064,7 +1066,7 @@ class StreamHandler {
       loopKeepAliveTimer.unref?.();
       let toolResults;
       try {
-        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop);
+        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, { sessionId });
       } catch (toolExecErr) {
         clearInterval(loopKeepAliveTimer);
         throw toolExecErr;
@@ -1105,7 +1107,7 @@ class StreamHandler {
         toolStatusSummaryItems.push(`${toolCall.name} ${statusText}${result?.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
 
         if ((shouldShowVCP || forceThisOne) && !res.writableEnded && !res.destroyed) {
-          const text = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
+          const text = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.vcpInfoPayload || result.raw || result.error, abortController);
           if (text) visibleToolResults.push(text);
         }
       }

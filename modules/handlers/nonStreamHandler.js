@@ -212,6 +212,8 @@ class NonStreamHandler {
       reasoningToContentModels
     );
     const reasoningTag = normalizeReasoningTag(reasoningToContentTag);
+    const rawSessionId = req?.headers?.['x-vcp-session-id'] || null;
+    const sessionId = typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : null;
 
     const containsImageUrlPart = (content) => Array.isArray(content) &&
       content.some(part => part?.type === 'image_url' && part.image_url && typeof part.image_url.url === 'string');
@@ -425,7 +427,7 @@ class NonStreamHandler {
         // 执行 Archery 调用
         const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
-            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop);
+            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop, { sessionId });
             const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
             if (isError) {
@@ -436,7 +438,7 @@ class NonStreamHandler {
               }] };
               const forceThisOne = !shouldShowVCP && toolCall.markHistory;
               if ((shouldShowVCP || forceThisOne) && (isError || forceThisOne)) {
-                const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
+                const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.vcpInfoPayload || result.raw || result.error, abortController);
                 if (vcpText) visibleToolResults.push(vcpText);
               }
             } else if (result.approvalFeedbackContent?.length) {
@@ -545,7 +547,7 @@ class NonStreamHandler {
         nonStreamActivityTimer.unref?.();
         let toolResults;
         try {
-          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop);
+          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sessionId });
         } finally {
           clearInterval(nonStreamActivityTimer);
           touchRequestActivity?.();
@@ -585,7 +587,7 @@ class NonStreamHandler {
           toolStatusSummaryItems.push(`${toolCall.name} ${statusText}${result?.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
 
           if (shouldShowVCP || forceThisOne) {
-            const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
+            const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.vcpInfoPayload || result.raw || result.error, abortController);
             if (vcpText) visibleToolResults.push(vcpText);
           }
         }
