@@ -34,8 +34,11 @@ const { createSearchAdapter } = require('./runtime/adapters/search.js');
 const { createWriteFileAdapter } = require('./runtime/adapters/writeFile.js');
 const { createEditFileAdapter } = require('./runtime/adapters/editFile.js');
 const { normalizeCode, createFailureResult, toHostResult } = require('./runtime/result.js');
+const { createSessionState } = require('./runtime/session-state.js');
+const { attachHostProjection } = require('./runtime/ai-projection.js');
 
 const PLUGIN_DIR = __dirname;
+const sessionState = createSessionState();
 
 // ── 模块级生命周期（单实例）──
 let runtime = null;          // 唯一实例（首次创建后不再重建）
@@ -521,16 +524,31 @@ async function processToolCall(args = {}, context = {}) {
   const invocationId = crypto.randomUUID();
   const tool = (args && typeof args === 'object' && !Array.isArray(args) && typeof args.tool === 'string')
     ? args.tool : undefined;
+  const isHostDirectCall = Boolean(
+    context && typeof context === 'object' &&
+    typeof context.pluginName === 'string' && context.pluginName.trim()
+  );
+  const scopeKey = isHostDirectCall
+    ? ((typeof context.sessionKey === 'string' && context.sessionKey.trim())
+      || `ip:${(typeof context.requestIp === 'string' && context.requestIp.trim()) || 'local'}`)
+    : null;
+  const maidName = (args && typeof args === 'object' && !Array.isArray(args) && typeof args.maid === 'string' && args.maid.trim())
+    ? args.maid.trim()
+    : undefined;
+  const finalizeHostResult = (hostResult, hashMeta) => (
+    isHostDirectCall ? attachHostProjection(hostResult, { hashMeta, maidName, sessionState }) : hostResult
+  );
+
   // R08：入口时刻捕获单调期限（若宿主未提供）。不能等 initialize 后重给 120s。
   if (context && typeof context === 'object' && !Number.isFinite(context.deadlineMonotonicMs)) {
     context = { ...context, deadlineMonotonicMs: performance.now() + 120000 };
   }
   if (initState === 'closed') {
-    return buildEntryFailure(invocationId, tool, 'RUNTIME_CLOSED', 'VCPToolKit is closed.');
+    return finalizeHostResult(buildEntryFailure(invocationId, tool, 'RUNTIME_CLOSED', 'VCPToolKit is closed.'));
   }
   // 失败保持：不重建、不重试、不执行失败实例
   if (initState === 'failed') {
-    return initFailureResult(invocationId, tool);
+    return finalizeHostResult(initFailureResult(invocationId, tool));
   }
   if (initState !== 'ready') {
     // 等待同一次初始化（首次惰性触发或并发共享）；构造同步抛错也在此转换为标准错误
@@ -541,14 +559,23 @@ async function processToolCall(args = {}, context = {}) {
       initErr = e;
     }
     if (initState === 'closed') {
-      return buildEntryFailure(invocationId, tool, 'RUNTIME_CLOSED', 'VCPToolKit is closed.');
+      return finalizeHostResult(buildEntryFailure(invocationId, tool, 'RUNTIME_CLOSED', 'VCPToolKit is closed.'));
     }
     if (initErr || initState === 'failed') {
       if (!initFailure && initErr) initFailure = initErr; // E-8：补记（覆盖首次路径）
-      return initFailureResult(invocationId, tool);
+      return finalizeHostResult(initFailureResult(invocationId, tool));
     }
   }
-  return runtime.execute(args, context);
+  if (!isHostDirectCall) {
+    return runtime.execute(args, context);
+  }
+  const prepared = sessionState.prepareInboundArgs(args, scopeKey);
+  if (!prepared.ok) {
+    return finalizeHostResult(toHostResult(prepared.errorReceipt));
+  }
+  const hostResult = await runtime.execute(prepared.effectiveArgs, context);
+  const hashMeta = sessionState.recordProtocolV1HashState(hostResult && hostResult.result, prepared.hashContext);
+  return finalizeHostResult(hostResult, hashMeta);
 }
 
 function shutdown() {
@@ -565,6 +592,7 @@ function shutdown() {
     }
     runtime = null;
     taskController = null; // 组合引用释放（未初始化实例无已打开资源：构造不连总线/不建库）
+    sessionState.reset();
     // E-10：清理本模块自身的 require 缓存。宿主热重载「shutdown → require → initialize」
     // 的第二步因此得到全新实例（模块级状态随新实例整体归零），而非拿回本已封闭的旧实例。
     // closed 的单向语义不变：本实例引用仍拒绝一切调用，只是不再充当后代的缓存来源。
