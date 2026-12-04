@@ -1,0 +1,2 @@
+# 隔离冻结历史文档，避免 Search (rg) 检索噪音；不影响 check-delivery 与 test:contract
+docs/history/

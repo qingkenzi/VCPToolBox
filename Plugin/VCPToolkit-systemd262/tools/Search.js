@@ -355,7 +355,7 @@ async function searchWithRg(rgPath, args, searchPath, signal, degradedReasons = 
     const effectiveLimit = normalizeLimit(limit);
     const contextValue = context > 0 ? context : 0;
 
-    const rgArgs = ['--json', '--line-number', '--color=never', '--hidden'];
+    const rgArgs = ['--json', '--line-number', '--color=never', '--hidden', '--glob', '!.git'];
     if (ignoreCase) rgArgs.push('--ignore-case');
     if (literal) rgArgs.push('--fixed-strings');
     if (glob) rgArgs.push('--glob', glob);

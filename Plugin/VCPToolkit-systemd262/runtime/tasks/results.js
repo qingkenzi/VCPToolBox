@@ -21,7 +21,8 @@ const DEFAULTS = Object.freeze({
   reserveMs: 2000,
   pollIntervalMs: 300,
   defaultAwaitTimeoutS: 30,
-  readMaxRecords: 200,
+  readMaxRecords: 160,
+  readMaxBytes: 5400,
 });
 
 /** kill 外部信号号 → 信号名（snapshot 映射用；未映射 → null，不猜）。 */

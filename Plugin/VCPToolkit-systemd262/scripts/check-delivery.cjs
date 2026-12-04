@@ -19,6 +19,7 @@ const REQUIRED = [
   'docs/history/RENAME-RECORD.md', 'docs/history/修正执行包/README.md',
   'docs/history/阶段一验收包/contract.test.cjs',
   'native/rg', 'native/rg.sha256', 'native/vcp-task-helper', 'native/vcp-task-helper.sha256',
+  'native/task-helper.c', 'native/build-helper.cjs', 'native/helper-build.json',
 ];
 const read = (name) => fs.readFileSync(path.join(ROOT, name), 'utf8');
 const json = (name) => JSON.parse(read(name));
@@ -99,7 +100,7 @@ function main() {
   }
   console.log(`[delivery] syntax OK: ${jsCount} JavaScript/CommonJS files, ${jsonCount} JSON files`);
   console.log('[delivery] PASS (source layout only; not a live platform acceptance)');
-  console.log('[delivery] Note: vcp-task-helper is bundled binary-only; rebuild sources are not included.');
+  console.log('[delivery] Note: vcp-task-helper includes rebuild sources (native/task-helper.c, native/build-helper.cjs); rg remains bundled binary-only.');
 }
 
 try { main(); } catch (error) {

@@ -152,8 +152,9 @@ function buildTransientSpec(input, policy = {}, paths = {}) {
     // 任务 cwd 由任务自身 shell 应用；unit 级 WorkingDirectory 不再承载任务 cwd，
     // 使 ExecStopPost（receipt writer）不受任务 cwd 影响（G0-01d 修正方案 §2.1）。
     // cd 失败 → exit 200，与 systemd 原生 EXIT_CHDIR 同码，下游可观测值不变。
+    // P0-1：通过 ExecStartEx 的 no-env-expand 禁用 systemd 对 $VAR/${VAR} 的抢先展开。
     argv: [BASH, '-c', 'cd -- "$1" || exit 200; shift; exec "$@"', 'vcp-task', cwd, BASH, '-c', command],
-    flags: false,
+    flags: ['no-env-expand'],
   };
 
   // ExecStopPost：只携带固定身份 + 固定 receipt 目录。result / exit 字段由
@@ -178,7 +179,7 @@ function buildTransientSpec(input, policy = {}, paths = {}) {
   properties.set('ExitType', P('s', 'cgroup'));
   properties.set('RemainAfterExit', P('b', false));
   properties.set('Restart', P('s', 'no'));
-  properties.set('ExecStart', P('a(sasb)', [[execStart.path, execStart.argv, execStart.flags]]));
+  properties.set('ExecStartEx', P('a(sasas)', [[execStart.path, execStart.argv, execStart.flags]]));
   properties.set('ExecStopPost', P('a(sasb)', [[execStopPost.path, execStopPost.argv, execStopPost.flags]]));
   // 收尾程序（ExecStopPost）必须有恒存在的 cwd；任务 cwd 已移入 ExecStart（见上）。
   properties.set('WorkingDirectory', P('s', '/'));

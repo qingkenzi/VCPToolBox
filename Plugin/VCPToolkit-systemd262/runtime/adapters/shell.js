@@ -27,6 +27,8 @@
 
 /** ShellRun/ShellAwait 的默认等待秒数（§9）。 */
 const DEFAULT_TIMEOUT_SECONDS = 30;
+/** ShellAwait.tail 允许的最大尾行数。 */
+const MAX_TAIL_LINES = 500;
 
 // B-6（2026-10-10）：解码原语统一从 runtime/decode.js 取（唯一事实源，不再就地复制）。
 const { invalid, isPlainObject, decodeStrictBool } = require('../decode');
@@ -84,6 +86,26 @@ function decodeOptionalRequestId(value, tool) {
   return value;
 }
 
+/** 解码可选 tail（ShellAwait）：1..500 正整数或纯十进制正整数字符串。 */
+function decodeOptionalTail(value, tool) {
+  if (value === undefined) return undefined;
+  let n;
+  if (typeof value === 'string') {
+    if (!/^\d+$/.test(value)) {
+      throw invalid(`${tool}: "tail" must be a positive integer between 1 and ${MAX_TAIL_LINES}.`);
+    }
+    n = Number(value);
+  } else if (typeof value === 'number') {
+    n = value;
+  } else {
+    throw invalid(`${tool}: "tail" must be a positive integer between 1 and ${MAX_TAIL_LINES}.`);
+  }
+  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_TAIL_LINES) {
+    throw invalid(`${tool}: "tail" must be a positive integer between 1 and ${MAX_TAIL_LINES}.`);
+  }
+  return n;
+}
+
 // ───────────────────────── ShellRun ─────────────────────────
 
 /**
@@ -135,6 +157,13 @@ function decodeShellAwaitArgs(raw) {
       throw invalid('ShellAwait: "cursor" must be a non-empty string.');
     }
     decoded.cursor = raw.cursor;
+  }
+  const tail = decodeOptionalTail(raw.tail, 'ShellAwait');
+  if (tail !== undefined) {
+    if (decoded.cursor !== undefined) {
+      throw invalid('ShellAwait: "tail" and "cursor" are mutually exclusive.');
+    }
+    decoded.tail = tail;
   }
   return decoded;
 }

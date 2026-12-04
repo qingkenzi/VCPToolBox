@@ -156,9 +156,11 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   const pollIntervalMs = Math.max(250, positive(policy.pollIntervalMs, DEFAULTS.pollIntervalMs));
   const stopWaitMs = positive(policy.stopWaitMs, (policy.stopGraceMs || LIMITS.DEFAULT_STOP_GRACE_MS) + 5000);
   const defaultAwaitTimeoutS = positive(policy.defaultAwaitTimeoutS, DEFAULTS.defaultAwaitTimeoutS);
+  const maxAwaitTimeoutS = Math.min(90, Math.max(defaultAwaitTimeoutS, Math.floor((hostTimeoutMs - reserveMs) / 1000) - 20));
+  const emptyTimeoutStreak = new Map();
   const readLimits = {
     maxRecords: Math.min(1024, positive(policy.readMaxRecords, DEFAULTS.readMaxRecords)),
-    maxBytes: LIMITS.DEFAULT_JOURNAL_WINDOW_BYTES,
+    maxBytes: positive(policy.readMaxBytes, DEFAULTS.readMaxBytes),
     maxMessageBytes: 64 * 1024,
   };
   const reservation = {
@@ -706,30 +708,105 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
    * 读取输出窗口。返回 { output, cursor, limited, encoding, error? }。
    * 错误码（LOG_UNAVAILABLE/CURSOR_EXPIRED/INVALID_CURSOR…）以 error 形式抛给调用方按 §2.7 映射。
    */
-  async function readOutputWindow(row, requestCursor) {
+  async function readOutputWindow(row, requestCursor, tailLines = null) {
     const identity = identityForRow(row);
     if (!identity.systemdInvocationId) {
       // invocation 未观测到：不能按 unit 猜日志 → 空窗口；零进展锚点仍按 §2.4 重铸 n+1
       return {
         output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
-        limited: false, complete: false, encoding: 'none', records: 0, invocationPending: true,
+        limited: false, complete: false, headSkipped: false, encoding: 'none', records: 0, invocationPending: true,
+      };
+    }
+    const checkRes = (res) => {
+      switch (res.code) {
+        case 'OK':
+        case 'OK_LIMIT':
+        case 'OK_END':
+          return;
+        case 'EXTERNAL_CANCEL':
+          throw errWith('ABORTED', 'read cancelled');
+        default:
+          throw errWith(
+            res.code === 'MISSING_INVOCATION' || res.code === 'INCONSISTENT_END' ? 'LOG_UNAVAILABLE' : res.code,
+            `journal read: ${res.code}${res.reason ? ` (${res.reason})` : ''}`,
+          );
+      }
+    };
+    if (Number.isSafeInteger(tailLines) && tailLines > 0) {
+      const scanLimits = {
+        maxRecords: 1024,
+        maxBytes: LIMITS.DEFAULT_JOURNAL_READ_MAX_BYTES,
+        maxMessageBytes: readLimits.maxMessageBytes,
+      };
+      const MAX_TAIL_SCAN_PAGES = 32;
+      const tailBuf = [];
+      let headSkipped = false;
+      let cur = null;
+      let lastRes = null;
+      for (let page = 0; page < MAX_TAIL_SCAN_PAGES; page += 1) {
+        const res = await reader.readWindow(identity, cur, scanLimits);
+        checkRes(res);
+        lastRes = res;
+        for (const rec of (res.records || [])) {
+          const b = rec.message instanceof Buffer ? rec.message : Buffer.from(String(rec.message ?? ''), 'utf8');
+          if (b.length === 0) continue;
+          tailBuf.push({ ...rec, message: b });
+          if (tailBuf.length > tailLines) {
+            tailBuf.shift();
+            headSkipped = true;
+          }
+        }
+        if (res.complete === true || !res.nextCursor) break;
+        cur = res.nextCursor;
+      }
+      // 受单页字节上限约束，从尾部保留最新记录
+      let keptBytes = 0;
+      let startIdx = tailBuf.length;
+      for (let i = tailBuf.length - 1; i >= 0; i -= 1) {
+        const need = tailBuf[i].message.length + 1;
+        if (startIdx < tailBuf.length && keptBytes + need > readLimits.maxBytes) {
+          headSkipped = true;
+          break;
+        }
+        keptBytes += need;
+        startIdx = i;
+      }
+      const kept = tailBuf.slice(startIdx);
+      const eofTerminal = lastRes && lastRes.complete === true && isTerminalFinal(row.state);
+      const bufs = [];
+      let nonUtf8 = false;
+      for (let ri = 0; ri < kept.length; ri += 1) {
+        const rec = kept[ri];
+        let b = rec.message;
+        if (kept.length === 1 && b.length > readLimits.maxBytes) {
+          let cutOff = b.length - readLimits.maxBytes;
+          while (cutOff < b.length && (b[cutOff] & 0xc0) === 0x80) cutOff += 1;
+          b = b.subarray(cutOff);
+          headSkipped = true;
+        }
+        if (rec.encoding === 'non-utf8') nonUtf8 = true;
+        bufs.push(b);
+        const isLast = ri === kept.length - 1;
+        if (!rec.cut && !(isLast && eofTerminal)) bufs.push(Buffer.from('\n'));
+      }
+      const output = Buffer.concat(bufs).toString('utf8');
+      const anchorRes = lastRes || { records: [], nextCursor: null, complete: true };
+      const anchor = computeAnchor(row, null, anchorRes);
+      const eofReached = Boolean(lastRes && lastRes.complete === true);
+      return {
+        output,
+        cursor: anchor,
+        limited: !eofReached || headSkipped,
+        complete: eofReached && !headSkipped,
+        eofReached,
+        headSkipped,
+        encoding: nonUtf8 ? 'non-utf8' : (bufs.length ? 'utf8' : 'none'),
+        records: kept.length,
+        invocationPending: false,
       };
     }
     const res = await reader.readWindow(identity, requestCursor ?? null, readLimits);
-    switch (res.code) {
-      case 'OK':
-      case 'OK_LIMIT':
-      case 'OK_END':
-        break;
-      case 'EXTERNAL_CANCEL':
-        throw errWith('ABORTED', 'read cancelled');
-      default:
-        // INVALID_CURSOR / CURSOR_EXPIRED / LOG_UNAVAILABLE / MISSING_INVOCATION / INCONSISTENT_END
-        throw errWith(
-          res.code === 'MISSING_INVOCATION' || res.code === 'INCONSISTENT_END' ? 'LOG_UNAVAILABLE' : res.code,
-          `journal read: ${res.code}${res.reason ? ` (${res.reason})` : ''}`,
-        );
-    }
+    checkRes(res);
     const recs = res.records || [];
     // 窗口已读尽（endOfLog）且任务已终态：末记录不再回补 '\n'——
     // 无法从冻结 helper（无 line_break 字段）区分 echo/printf，取“不给终态输出追加字节”，
@@ -737,11 +814,13 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     const eofTerminal = res.complete === true && isTerminalFinal(row.state);
     const bufs = [];
     let nonUtf8 = false;
+    let deliveredRecords = 0;
     for (let ri = 0; ri < recs.length; ri += 1) {
       const rec = recs[ri];
       const b = rec.message instanceof Buffer ? rec.message : Buffer.from(String(rec.message ?? ''), 'utf8');
       if (rec.encoding === 'non-utf8') nonUtf8 = true;
       if (b.length === 0) continue;
+      deliveredRecords += 1;
       bufs.push(b);
       // journald 对 stdout 记录已剥离尾换行（_LINE_BREAK=eof），原始 MESSAGE 不含分隔符；
       // 在记录边界回补 '\n'（同 journalctl -o cat 呈现）。cut 记录（跨窗口分片）不补，
@@ -756,8 +835,9 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       cursor: anchor,
       limited: res.partialReason === PARTIAL_REASON.LIMIT,
       complete: res.complete === true, // 窗口读尽（endOfLog 且无预算截断）；不等同任务终结
+      headSkipped: false,
       encoding: nonUtf8 ? 'non-utf8' : (bufs.length ? 'utf8' : 'none'),
-      records: (res.records || []).length,
+      records: deliveredRecords,
       invocationPending: false,
     };
   }
@@ -861,8 +941,8 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
 
   // ───────────────────── 业务结果组装 ─────────────────────
 
-  function awaitArgs(handle, cursor) {
-    const args = { handle, timeout: defaultAwaitTimeoutS };
+  function awaitArgs(handle, cursor, timeoutS = defaultAwaitTimeoutS) {
+    const args = { handle, timeout: timeoutS };
     if (cursor) args.cursor = cursor;
     return args;
   }
@@ -900,11 +980,11 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     return cgroupPopulated(snap.controlGroup, { root: cgroupRoot });
   }
 
-  async function finalizeResult({ row, requestCursor, partialReason, extraData = {}, hint = '', budget = null }) {
+  async function finalizeResult({ row, requestCursor, tailLines = null, partialReason, extraData = {}, hint = '', budget = null }) {
     let win;
     try {
       // R08：最终日志读取受剩余预算约束（waitRead）；没有剩余预算就直接返回未读完的可恢复结果。
-      const doRead = () => readOutputWindow(row, requestCursor);
+      const doRead = () => readOutputWindow(row, requestCursor, tailLines);
       if (budget && budget.remainingMs() <= 0) {
         win = {
           output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
@@ -936,7 +1016,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     ) {
       await new Promise((r) => { setTimeout(r, 200); });
       try {
-        win = await readOutputWindow(row, null);
+        win = await readOutputWindow(row, null, tailLines);
       } catch (e) {
         if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
         win = {
@@ -960,22 +1040,40 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     // 窗口是否读尽 = reader.complete（预算截断 或 helper 自身记录上限均会为 false）
     const windowDone = win.complete !== false;
 
+    if (terminal) {
+      emptyTimeoutStreak.delete(row.handle);
+    }
     if (!terminal || !windowDone || readFailed) {
       // 未终结 / 终结但窗口未读完（limit=窗口维度）/ 日志通道故障（不以空输出冒充读尽）
       const reason = readFailed ? PARTIAL_REASON.UNKNOWN : (terminal ? PARTIAL_REASON.LIMIT : (partialReason || PARTIAL_REASON.UNKNOWN));
+      let nextTimeoutS = defaultAwaitTimeoutS;
+      if (!terminal && !readFailed && reason === PARTIAL_REASON.TIMEOUT && win.records === 0) {
+        const streak = (emptyTimeoutStreak.get(row.handle) || 0) + 1;
+        emptyTimeoutStreak.set(row.handle, streak);
+        nextTimeoutS = Math.min(maxAwaitTimeoutS, defaultAwaitTimeoutS * Math.min(streak + 1, 3));
+      } else if (!terminal && win.records > 0) {
+        emptyTimeoutStreak.delete(row.handle);
+      }
       if (readFailed) {
         hint = win.cancelled
           ? '本次读取被取消（任务未受影响）：凭 nextAction.args 立即重试即可。'
           : '日志通道不可用：任务状态仍有效；凭 nextAction.args 续读，通道恢复后可重试。';
       }
+      const tailTerminalEof = terminal && !readFailed && Number.isSafeInteger(tailLines) && win.eofReached === true && win.headSkipped === true;
       let nextAction = null;
-      // reread = 有已保留未交付内容（limit 截断）/ 已终结但窗口未读完 / 调用者携 cursor 续读；
-      // 活跃任务当前窗口已读尽（endOfLog 且无 requestCursor）→ await 轮询（§2.3：等新日志）。
-      if ((terminal || requestCursor || win.limited) && win.cursor) {
+      if (tailTerminalEof) {
+        nextAction = buildNextAction({
+          kind: 'none',
+          resubmitAllowed: false,
+          hint: '已返回尾部输出（头部已跳过）。',
+        });
+      } else if ((terminal || requestCursor || (win.limited && !Number.isSafeInteger(tailLines))) && win.cursor) {
+        // reread = 有已保留未交付内容（limit 截断）/ 已终结但窗口未读完 / 调用者携 cursor 续读；
+        // 活跃任务当前窗口已读尽（endOfLog 且无 requestCursor）→ await 轮询（§2.3：等新日志）。
         nextAction = buildNextAction({
           kind: 'reread',
           tool: 'ShellAwait',
-          args: { ...awaitArgs(row.handle, win.cursor), cursor: win.cursor },
+          args: { ...awaitArgs(row.handle, win.cursor, nextTimeoutS), cursor: win.cursor },
           resubmitAllowed: false,
           hint: hint || (terminal
             ? '任务已终结，输出尚未读完：带上 nextAction.args 原样续读。'
@@ -986,14 +1084,14 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         nextAction = buildNextAction({
           kind: 'await',
           tool: 'ShellAwait',
-          args: awaitArgs(row.handle, win.cursor),
+          args: awaitArgs(row.handle, win.cursor, nextTimeoutS),
           resubmitAllowed: false,
           hint: hint || '不要重跑命令：凭 nextAction.args 续查。',
         });
       }
       const data = buildPendingData({
         handle: row.handle,
-        cursor: win.cursor,
+        cursor: tailTerminalEof ? null : win.cursor,
         commitState: commitStateOf(row),
         nextAction,
         extra: {
@@ -1644,11 +1742,18 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         requestCursor: null,
         partialReason,
         extraData: { jobId: startRes && startRes.jobId ? String(startRes.jobId) : null, requestId },
-        hint: waitOut.outcome === 'closing' ? '控制器已关闭；任务继续运行，可由新实例凭 handle 续查。' : '',
+        hint: waitOut.outcome === 'closing' ? '控制器已关闭；任务继续运行，可由新实例凭 nextAction.args 续查。' : '',
         budget: context.budget,
       });
       if (waitOut.outcome === 'closing' && result.meta.complete === false && result.data.nextAction) {
-        result.data.nextAction = buildNextAction({ kind: 'none', resubmitAllowed: false, hint: '控制器已关闭；任务继续运行，可由新实例凭 handle 续查。' });
+        result.data.nextAction = buildNextAction({
+          kind: 'await',
+          tool: 'ShellAwait',
+          args: awaitArgs(waitOut.row.handle, null),
+          resubmitAllowed: false,
+          hint: '控制器已关闭；任务继续运行，可由新实例凭 nextAction.args 续查。',
+        });
+        result.data.cursor = null;
       }
       return result;
     } catch (e) {
@@ -1696,6 +1801,10 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     // ── R07：handle/requestId 二选一。requestId 先 lookupRequest，找到后统一转到实际 handle。──
     let handle = typeof args.handle === 'string' ? args.handle : null;
     const requestCursor = args.cursor || null;
+    const tailLines = Number.isSafeInteger(args.tail) && args.tail > 0 ? args.tail : null;
+    if (requestCursor && tailLines != null) {
+      return toErrorResult(errWith('INVALID_ARGUMENT', 'ShellAwait: "tail" and "cursor" are mutually exclusive.'), handle);
+    }
     const timeoutS = Number.isSafeInteger(args.timeout) ? args.timeout : defaultAwaitTimeoutS;
     if (!handle && typeof args.requestId === 'string') {
       const requestId = args.requestId;
@@ -1745,13 +1854,13 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       }
       if (isTerminalFinal(row.state)) {
         // §2.4 不变式 1：已终态也尊重 cursor——先交付窗口，再报终态（在 finalizeResult 内一体返回）
-        return await finalizeResult({ row, requestCursor, partialReason: PARTIAL_REASON.LIMIT, budget: context.budget });
+        return await finalizeResult({ row, requestCursor, tailLines, partialReason: PARTIAL_REASON.LIMIT, budget: context.budget });
       }
       if (timeoutS <= 0) {
         // 仅快照：一次对账 + 窗口，不等待
         row = await reconcile(handle);
         return await finalizeResult({
-          row, requestCursor,
+          row, requestCursor, tailLines,
           partialReason: isTerminalFinal(row.state) ? PARTIAL_REASON.LIMIT : PARTIAL_REASON.RUNNING,
           budget: context.budget,
         });
@@ -1770,12 +1879,20 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       const result = await finalizeResult({
         row: waitOut.row,
         requestCursor,
+        tailLines,
         partialReason,
-        hint: waitOut.outcome === 'closing' ? '控制器已关闭；任务继续运行，可由新实例凭 handle 续查。' : '',
+        hint: waitOut.outcome === 'closing' ? '控制器已关闭；任务继续运行，可由新实例凭 nextAction.args 续查。' : '',
         budget: context.budget,
       });
       if (waitOut.outcome === 'closing' && result.meta.complete === false && result.data.nextAction) {
-        result.data.nextAction = buildNextAction({ kind: 'none', resubmitAllowed: false, hint: '控制器已关闭；任务继续运行，可由新实例凭 handle 续查。' });
+        result.data.nextAction = buildNextAction({
+          kind: 'await',
+          tool: 'ShellAwait',
+          args: awaitArgs(waitOut.row.handle, null),
+          resubmitAllowed: false,
+          hint: '控制器已关闭；任务继续运行，可由新实例凭 nextAction.args 续查。',
+        });
+        result.data.cursor = null;
       }
       return result;
     } catch (e) {

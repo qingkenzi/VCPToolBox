@@ -19,14 +19,16 @@
  *   npm test                                 # package.json 已指向本脚本
  *
  * 环境：
- *   VCP_TOOLKIT_NODE      期望 Node 24 可执行文件（缺省 /usr/local/bin/node）
- *   VCP_TOOLKIT_TEST_GLOB 默认测试 glob（缺省 tests 下的一层单测 + repair）
+ *   VCP_TOOLKIT_NODE             期望 Node 24 可执行文件（缺省 /usr/local/bin/node）
+ *   VCP_TOOLKIT_TEST_GLOB        默认测试 glob（缺省 tests 下的一层单测 + repair）
+ *   VCP_TOOLKIT_TEST_CONCURRENCY 测试文件并发上限（正整数；缺省 min(4, availableParallelism)）
  *
  * 注：注释里不写带星号斜杠的 glob 字面量，避免提前终止块注释。
  */
 
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -49,9 +51,24 @@ function nativeOk() {
   }
 }
 
+/** 解析测试文件并发上限（防全量并发争抢 CPU 拖超时单个重负载用例，如 R04-03）。 */
+function resolveConcurrency() {
+  const raw = process.env.VCP_TOOLKIT_TEST_CONCURRENCY;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && n >= 1) return n;
+  }
+  const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4;
+  return Math.max(1, Math.min(4, cpus));
+}
+
 function runWith(execPath, targets) {
   // DR-00（纯插件化）：不注入任何宿主候选。插件 test-suite 不依赖宿主实现。
-  return spawnSync(execPath, ['--test', ...targets], { stdio: 'inherit', cwd: ROOT });
+  const hasExplicit = targets.some(
+    (a) => a === '--test-concurrency' || String(a).startsWith('--test-concurrency=')
+  );
+  const testFlags = hasExplicit ? ['--test'] : ['--test', `--test-concurrency=${resolveConcurrency()}`];
+  return spawnSync(execPath, [...testFlags, ...targets], { stdio: 'inherit', cwd: ROOT });
 }
 
 function main() {

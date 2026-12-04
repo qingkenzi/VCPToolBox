@@ -1,0 +1,345 @@
+'use strict';
+/**
+ * tests/p0-p2-fixes.test.cjs — 262 实战痛点修复专项回归（P0-1 / P0-2 / P1 / P2）。
+ *
+ * 覆盖：
+ *  - P0-1：spec.js 使用 ExecStartEx + ['no-env-expand']，杜绝 systemd 抢先展开 $VAR/${VAR}。
+ *  - P0-2：ShellAwait.tail 参数校验与互斥约束、终态尾部直读（不伪造 complete）、
+ *          160 行 / 6000 字节双阈值默认预算。
+ *  - P1  ：控制器 closing 降级分支返回单通道 await + 清理裸 cursor。
+ *  - P2  ：空字节记录不计入 data.records；连续空超时按 30→60→90 阶梯退避并在有输出时复位。
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const { buildTransientSpec } = require('../runtime/tasks/spec.js');
+const { decodeShellAwaitArgs, createShellAdapters } = require('../runtime/adapters/shell.js');
+const { DEFAULTS } = require('../runtime/tasks/results.js');
+const { createTaskController } = require('../runtime/tasks/controller.js');
+const { createJournalReader } = require('../runtime/tasks/journal.js');
+const { normalizeProtocolV1 } = require('../runtime/result.js');
+const { encodeCursor } = require('../runtime/tasks/cursor.js');
+
+const HANDLE = 'sh-p0p2-fix';
+const UNIT = 'vcp-g0-p0p2-fix.service';
+const BOOT = 'boot-p0p2-fix';
+const INVOCATION = 'b'.repeat(32);
+
+function makeRow(overrides = {}) {
+  return {
+    handle: HANDLE, unit: UNIT, install_id: 'inst-p0p2', boot_id: BOOT,
+    systemd_invocation_id: INVOCATION, revision: 1, created_at: 1,
+    state: 'running', command: 'echo test', cwd: '/',
+    start_outcome: 'accepted', cause: null, uncertainty_reason: null,
+    termination: 'not_requested', stop_requested_at: null, stop_request_id: null,
+    stop_dispatch_state: 'not_sent', stop_ack_at: null, receipt_digest: null,
+    ...overrides,
+  };
+}
+
+function makeFixture(t, { initial = makeRow(), readWindow, onInspect, monotonicNow } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp-p0p2-'));
+  const row = { ...initial };
+  const store = {
+    async open() {}, async close() {},
+    async getTask(h) { return { task: h === row.handle ? { ...row } : null }; },
+    async listUnresolved() { return { tasks: [] }; },
+    async createIntent() { return { created: false, task: { ...row } }; },
+    async lookupRequest() { return { kind: 'found', handle: row.handle, task: { ...row } }; },
+    async applyEvidence(_h, patch) { Object.assign(row, patch); row.revision += 1; return { changed: true, task: { ...row } }; },
+    async importReceipt() { throw new Error('unexpected importReceipt'); },
+  };
+  let ctrlRef = null;
+  const client = {
+    async connect() {}, async probe() { return { ok: true }; }, async disconnect() {},
+    async subscribe() { return () => {}; }, async resetFailed() {},
+    async inspect() { return onInspect ? onInspect(ctrlRef) : null; },
+    async start() { throw new Error('must not start'); },
+    async stop() { throw new Error('must not stop'); },
+  };
+  const reader = {
+    async readWindow(identity, cursor, limits) {
+      return readWindow(identity, cursor, limits);
+    },
+  };
+  const ctrl = createTaskController({
+    store, client, reader, monotonicNow,
+    policy: {
+      unitPrefix: 'vcp-g0-', installId: row.install_id, bootId: BOOT,
+      helperPath: path.join(dir, 'unused-helper'), helperReceiptDir: dir,
+      stopWaitMs: 300, stopGraceMs: 200,
+    },
+  });
+  ctrlRef = ctrl;
+  t.after(async () => {
+    try { await ctrl.shutdown(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  const adapters = createShellAdapters(ctrl);
+  return {
+    ctrl, row,
+    async call(tool, args, ctx = {}) {
+      const adapter = adapters[tool];
+      const raw = await adapter.execute(adapter.decode(args), ctx);
+      return normalizeProtocolV1(tool, raw, 'test-inv');
+    },
+  };
+}
+
+// ───────────────────────── P0-1 ─────────────────────────
+
+test('P0-1: buildTransientSpec 使用 ExecStartEx(a(sasas)) 并携带 no-env-expand 标志', () => {
+  const cmd = 'P=http; echo "${P}://127.0.0.1" | awk \'{print $1}\'; printf \'%s %u\\n\' ok';
+  const spec = buildTransientSpec(
+    { installId: 'inst-p0', handle: 'sh-p0', unit: 'vcp-task-p0.service', bootId: 'boot-p0', command: cmd },
+    {},
+    { cwd: '/tmp', helperPath: '/tmp/h', helperReceiptDir: '/tmp/r' },
+  );
+  assert.equal(spec.properties.has('ExecStart'), false);
+  const prop = spec.properties.get('ExecStartEx');
+  assert.ok(prop, 'ExecStartEx property must exist');
+  assert.equal(prop.signature, 'a(sasas)');
+  assert.deepEqual(prop.value[0][2], ['no-env-expand']);
+  assert.equal(prop.value[0][1][prop.value[0][1].length - 1], cmd);
+});
+
+// ───────────────────────── P0-2 ─────────────────────────
+
+test('P0-2: decodeShellAwaitArgs 支持 tail(1..500) 并与 cursor 互斥', () => {
+  assert.deepEqual(decodeShellAwaitArgs({ handle: 'h1', tail: 20 }), { handle: 'h1', timeout: 30, tail: 20 });
+  assert.deepEqual(decodeShellAwaitArgs({ requestId: 'req-1', tail: '500', timeout: '0' }), { requestId: 'req-1', timeout: 0, tail: 500 });
+  for (const bad of [0, -1, 501, '0', '501', '1.5', '', null, true, {}]) {
+    assert.throws(() => decodeShellAwaitArgs({ handle: 'h1', tail: bad }), (e) => e.code === 'INVALID_ARGUMENT');
+  }
+  assert.throws(
+    () => decodeShellAwaitArgs({ handle: 'h1', cursor: 'c1', tail: 10 }),
+    (e) => e.code === 'INVALID_ARGUMENT',
+  );
+});
+
+test('P0-2: 默认窗口预算为 160 行 / 5400 字节（对齐宿主外层截断安全垫）', () => {
+  assert.equal(DEFAULTS.readMaxRecords, 160);
+  assert.equal(DEFAULTS.readMaxBytes, 5400);
+});
+
+test('P0-2: ShellAwait(tail) 终态跨页直读尾部 N 行且头部跳过时不伪造 complete', async (t) => {
+  const page2Cursor = encodeCursor({ h: HANDLE, b: BOOT, i: INVOCATION, jc: 'jc-16', off: 0, n: 1 });
+  const pages = {
+    null: {
+      code: 'OK_LIMIT',
+      records: Array.from({ length: 15 }, (_, idx) => ({
+        journalCursor: `jc-${idx + 1}`,
+        message: Buffer.from(`line-${idx + 1}`),
+        encoding: 'utf8',
+      })),
+      nextCursor: page2Cursor,
+      complete: false,
+      partialReason: 'limit',
+    },
+    [page2Cursor]: {
+      code: 'OK_END',
+      records: Array.from({ length: 10 }, (_, idx) => ({
+        journalCursor: `jc-${idx + 16}`,
+        message: Buffer.from(`line-${idx + 16}`),
+        encoding: 'utf8',
+      })),
+      nextCursor: null,
+      complete: true,
+    },
+  };
+  const f = makeFixture(t, {
+    initial: makeRow({ state: 'succeeded' }),
+    readWindow: async (_id, cur) => pages[cur === null ? 'null' : cur],
+  });
+
+  // 1. tail < 总行数：只返回最后 5 行，meta.complete=false，不泄漏游标
+  const rTail = await f.call('ShellAwait', { handle: HANDLE, tail: 5, timeout: 0 });
+  assert.equal(rTail.output, 'line-21\nline-22\nline-23\nline-24\nline-25');
+  assert.equal(rTail.data.records, 5);
+  assert.equal(rTail.meta.complete, false);
+  assert.equal(rTail.meta.partialReason, 'limit');
+  assert.equal(rTail.data.nextAction.kind, 'none');
+  assert.equal(rTail.data.cursor, null);
+
+  // 2. tail >= 总行数：完整交付且 meta.complete=true
+  const rAll = await f.call('ShellAwait', { handle: HANDLE, tail: 50, timeout: 0 });
+  assert.equal(rAll.data.records, 25);
+  assert.equal(rAll.meta.complete, true);
+  assert.equal(rAll.data.nextAction, undefined);
+});
+
+// ───────────────────────── P1 ─────────────────────────
+
+test('P1: 控制器 closing 降级分支返回单通道 await 且不泄漏裸 cursor', async (t) => {
+  const rawCur = encodeCursor({ h: HANDLE, b: BOOT, i: INVOCATION, jc: 'jc-1', off: 5, n: 1 });
+  const f = makeFixture(t, {
+    initial: makeRow({ state: 'running' }),
+    onInspect: (ctrl) => {
+      ctrl.beginShutdown();
+      return null;
+    },
+    readWindow: async () => ({
+      code: 'OK',
+      records: [{ journalCursor: 'jc-1', message: Buffer.from('hello'), encoding: 'utf8' }],
+      nextCursor: rawCur,
+      complete: false,
+    }),
+  });
+  const r = await f.call('ShellAwait', { handle: HANDLE, timeout: 5 });
+  assert.equal(r.meta.complete, false);
+  assert.equal(r.data.cursor, null);
+  assert.equal(r.data.nextAction.kind, 'await');
+  assert.equal(r.data.nextAction.tool, 'ShellAwait');
+  assert.equal(r.data.nextAction.args.handle, HANDLE);
+  assert.equal(r.data.nextAction.args.cursor, undefined);
+});
+
+// ───────────────────────── P2 ─────────────────────────
+
+test('P2: 空字节记录不计入 records，连续空超时按 30→60→90 阶梯退避且有输出即复位', async (t) => {
+  let tick = 1000;
+  let emitContent = false;
+  const f = makeFixture(t, {
+    initial: makeRow({ state: 'running' }),
+    monotonicNow: () => {
+      tick += 5000;
+      return tick;
+    },
+    readWindow: async () => (emitContent
+      ? {
+          code: 'OK_END',
+          records: [{ journalCursor: 'jc-2', message: Buffer.from('progress'), encoding: 'utf8' }],
+          nextCursor: null,
+          complete: true,
+        }
+      : {
+          code: 'OK_END',
+          records: [{ journalCursor: 'jc-1', message: Buffer.alloc(0), encoding: 'utf8' }],
+          nextCursor: null,
+          complete: true,
+        }),
+  });
+
+  const r1 = await f.call('ShellAwait', { handle: HANDLE, timeout: 1 });
+  assert.equal(r1.meta.partialReason, 'timeout');
+  assert.equal(r1.data.records, 0);
+  assert.equal(r1.data.nextAction.args.timeout, 60);
+
+  const r2 = await f.call('ShellAwait', { handle: HANDLE, timeout: 1 });
+  assert.equal(r2.data.records, 0);
+  assert.equal(r2.data.nextAction.args.timeout, 90);
+
+  const r3 = await f.call('ShellAwait', { handle: HANDLE, timeout: 1 });
+  assert.equal(r3.data.records, 0);
+  assert.equal(r3.data.nextAction.args.timeout, 90);
+
+  emitContent = true;
+  const r4 = await f.call('ShellAwait', { handle: HANDLE, timeout: 1 });
+  assert.equal(r4.data.records, 1);
+  assert.equal(r4.output, 'progress\n');
+  assert.equal(r4.data.nextAction.args.timeout, 30);
+});
+
+test('P0-2: journal.readWindow 优先在记录边界收手，仅单行本身超限时才分片续读', async () => {
+  const identity = {
+    handle: HANDLE,
+    installId: 'inst-p0p2',
+    bootId: BOOT,
+    unit: UNIT,
+    systemdInvocationId: INVOCATION,
+  };
+
+  // 1. 窗口已有完整记录且下一条超剩余字节预算 → 在记录边界收手，不腰斩第二行
+  const calls1 = [];
+  const allRecs = [
+    { journalCursor: 'jc-1', message: Buffer.from('a'.repeat(40)), encoding: 'utf8' },
+    { journalCursor: 'jc-2', message: Buffer.from('b'.repeat(40)), encoding: 'utf8' },
+  ];
+  const reader1 = createJournalReader({
+    backend: {
+      async read({ startJournalCursor, startOffset }) {
+        calls1.push({ startJournalCursor, startOffset });
+        const idx = startJournalCursor ? allRecs.findIndex((r) => r.journalCursor === startJournalCursor) : 0;
+        return {
+          records: idx >= 0 ? allRecs.slice(idx) : [],
+          endOfLog: true,
+        };
+      },
+    },
+  });
+
+  const w1 = await reader1.readWindow(identity, null, { maxRecords: 10, maxBytes: 60, maxMessageBytes: 1024 });
+  assert.equal(w1.code, 'OK_LIMIT');
+  assert.equal(w1.records.length, 1);
+  assert.equal(w1.records[0].journalCursor, 'jc-1');
+  assert.equal(w1.records[0].cut, false);
+  assert.equal(w1.records[0].message.toString('utf8'), 'a'.repeat(40));
+  assert.ok(w1.nextCursor);
+
+  const w2 = await reader1.readWindow(identity, w1.nextCursor, { maxRecords: 10, maxBytes: 60, maxMessageBytes: 1024 });
+  assert.equal(w2.code, 'OK_END');
+  assert.equal(w2.records.length, 1);
+  assert.equal(w2.records[0].journalCursor, 'jc-2');
+  assert.equal(w2.records[0].cut, false);
+  assert.equal(w2.records[0].message.toString('utf8'), 'b'.repeat(40));
+  assert.equal(w2.nextCursor, null);
+  assert.deepEqual(calls1[1], { startJournalCursor: 'jc-2', startOffset: 0 });
+
+  // 2. 单行本身超 maxBytes（records.length === 0）→ 正常分片续读且无损拼合
+  const calls2 = [];
+  const bigLine = '0123456789'.repeat(10);
+  const bigRec = { journalCursor: 'jc-big', message: Buffer.from(bigLine), encoding: 'utf8' };
+  const reader2 = createJournalReader({
+    backend: {
+      async read({ startJournalCursor, startOffset }) {
+        calls2.push({ startJournalCursor, startOffset });
+        return { records: [bigRec], endOfLog: true };
+      },
+    },
+  });
+
+  const s1 = await reader2.readWindow(identity, null, { maxRecords: 10, maxBytes: 60, maxMessageBytes: 1024 });
+  assert.equal(s1.code, 'OK_LIMIT');
+  assert.equal(s1.records.length, 1);
+  assert.equal(s1.records[0].cut, true);
+  assert.equal(s1.records[0].encoding, 'utf8-partial');
+  assert.ok(s1.nextCursor);
+
+  const s2 = await reader2.readWindow(identity, s1.nextCursor, { maxRecords: 10, maxBytes: 60, maxMessageBytes: 1024 });
+  assert.equal(s2.code, 'OK_END');
+  assert.equal(s2.records.length, 1);
+  assert.equal(s2.records[0].cut, false);
+  assert.equal(s2.nextCursor, null);
+  assert.equal(calls2[1].startJournalCursor, 'jc-big');
+  assert.equal(calls2[1].startOffset, 60);
+  assert.equal(
+    s1.records[0].message.toString('utf8') + s2.records[0].message.toString('utf8'),
+    bigLine,
+  );
+
+  // 3. 多行累计计入每行换行符 (+1 字节)，防止贴线超支触发宿主 6000 字符截断
+  const tightRecs = [
+    { journalCursor: 'jc-t1', message: Buffer.from('x'.repeat(30)), encoding: 'utf8' },
+    { journalCursor: 'jc-t2', message: Buffer.from('y'.repeat(30)), encoding: 'utf8' },
+  ];
+  const reader3 = createJournalReader({
+    backend: {
+      async read({ startJournalCursor }) {
+        const idx = startJournalCursor ? tightRecs.findIndex((r) => r.journalCursor === startJournalCursor) : 0;
+        return { records: idx >= 0 ? tightRecs.slice(idx) : [], endOfLog: true };
+      },
+    },
+  });
+  const t1 = await reader3.readWindow(identity, null, { maxRecords: 10, maxBytes: 60, maxMessageBytes: 1024 });
+  assert.equal(t1.code, 'OK_LIMIT');
+  assert.equal(t1.records.length, 1);
+  assert.equal(t1.records[0].journalCursor, 'jc-t1');
+  assert.ok(t1.nextCursor);
+
+  const t2 = await reader3.readWindow(identity, t1.nextCursor, { maxRecords: 10, maxBytes: 60, maxMessageBytes: 1024 });
+  assert.equal(t2.code, 'OK_END');
+  assert.equal(t2.records.length, 1);
+  assert.equal(t2.records[0].journalCursor, 'jc-t2');
+});

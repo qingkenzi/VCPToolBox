@@ -29,7 +29,6 @@ const crypto = require('node:crypto');
 const { createRuntime } = require('./runtime/runtime.js');
 const { createRegistry } = require('./runtime/registry.js');
 const { createReadFileAdapter } = require('./runtime/adapters/readFile.js');
-const { createLegacyAdapter } = require('./runtime/adapters/legacy.js');
 const { createShellAdapters } = require('./runtime/adapters/shell.js');
 const { createSearchAdapter } = require('./runtime/adapters/search.js');
 const { createWriteFileAdapter } = require('./runtime/adapters/writeFile.js');
@@ -47,17 +46,6 @@ let initFailure = null;       // 初始化失败的原始错误对象（E-8：�
 let shutdownPromise = null;  // 共享关闭过程（并发 shutdown 等同一过程）
 let taskController = null;   // C 批组合：config.taskController.enabled===true 才创建；默认 null（旧路径不变，待主审放行）
 
-// ── R5 兼容钩子状态 ──
-let lazyStateStore = null;
-let shellPathInvoked = false;
-let serviceShutdownInvoked = false;
-
-function getLegacyStateStore() {
-  shellPathInvoked = true;
-  if (!lazyStateStore) lazyStateStore = require(path.join(PLUGIN_DIR, 'Kernel', 'state-store.js'));
-  return lazyStateStore;
-}
-
 // ── Shell 能力门（确定性降级）──
 // 背景：fs-ext / better-sqlite3 是绑定 Node ABI 的原生模块。宿主用另一个解释器拉起
 // 插件时 dlopen 会失败（实测：systemd Node24/ABI137 vs PATH node22/ABI127）。
@@ -71,9 +59,8 @@ function getLegacyStateStore() {
 //  - 门**不是**静默回退：preflight 失败即锁定不可用（gate='gated'），绝不静默降级到 legacy。
 //    理由（历史教训）：ABI/解释器不匹配是**部署错误**，正确修法是用**构建它的同一 Node**
 //    运行/测试；曾提供 legacyShell 逃生门去糊，收益为负（奖励错误部署、掩盖腐坏），已移除。
-//  - legacy-optin：原生依赖可用、仅用户显式选择旧路径（enabled!==true + legacyShell=true）时，
-//    如实标注 mode='legacy-optin'，与确定性后端可区分。
-let shellGateMode = 'deterministic'; // 'deterministic' | 'legacy-optin' | 'gated'
+//  - 门态严格收敛为二态（deterministic / gated）：legacyShell 过渡路径已彻底移除。
+let shellGateMode = 'deterministic'; // 'deterministic' | 'gated'
 let shellGateReason = '';
 
 /** 关闭 Shell 门：结构化不可用（绝不静默回退到旧路径）。 */
@@ -156,17 +143,6 @@ function buildShellEntries(controller) {
   return { ShellRun: gated, ShellAwait: gated, ShellKill: gated };
 }
 
-function buildLegacyShellEntries() {
-  return {
-    ShellRun: createLegacyAdapter('ShellRun',
-      (args, ctx, state) => require(path.join(PLUGIN_DIR, 'tools', 'ShellRun.js')).shellRunExecute(args, ctx, state)),
-    ShellAwait: createLegacyAdapter('ShellAwait',
-      (args, ctx, state) => require(path.join(PLUGIN_DIR, 'tools', 'ShellRun.js')).shellAwaitExecute(args, ctx, state)),
-    ShellKill: createLegacyAdapter('ShellKill',
-      (args, ctx, state) => require(path.join(PLUGIN_DIR, 'tools', 'ShellRun.js')).shellKillExecute(args, ctx, state)),
-  };
-}
-
 function buildRegistry(controller) {
   const entries = {
     // ReadFile（第三阶段第四件补齐 · 裁定 B）：直产 protocol-v1。
@@ -192,14 +168,9 @@ function buildRegistry(controller) {
     entries.ShellRun = withShellGateCheck(shell.ShellRun);
     entries.ShellAwait = withShellGateCheck(shell.ShellAwait);
     entries.ShellKill = withShellGateCheck(shell.ShellKill);
-  } else if (shellGateMode === 'gated') {
-    // 门关：结构化不可用（绝不静默回退到旧路径）。
-    const shell = buildShellEntries(null);
-    entries.ShellRun = shell.ShellRun;
-    entries.ShellAwait = shell.ShellAwait;
-    entries.ShellKill = shell.ShellKill;
   } else {
-    const shell = buildLegacyShellEntries();
+    // 门关（或未启用确定性任务后端）：结构化不可用，绝不回退到旧路径。
+    const shell = buildShellEntries(null);
     entries.ShellRun = shell.ShellRun;
     entries.ShellAwait = shell.ShellAwait;
     entries.ShellKill = shell.ShellKill;
@@ -350,8 +321,11 @@ function createConfiguredTaskController(config) {
   // cursorSecret 必须**同时**注入 reader（解码）与 controller（policy，铸造）。
   // 原实现只给 reader：一旦配置了 secret，controller 仍用默认 secret 铸锚点，
   // reader 用注入 secret 解 —— 必然 INVALID_CURSOR，导致续读永远重头（n 爆炸）。
+  const helperLimit = Number.isSafeInteger(policy.readMaxRecords) && policy.readMaxRecords > 0
+    ? Math.min(1024, Math.max(256, policy.readMaxRecords + 1))
+    : 256;
   const reader = createJournalReader({
-    backend: createHelperBackend({ helperPath: policy.helperPath, timeoutMs: 15000 }),
+    backend: createHelperBackend({ helperPath: policy.helperPath, limit: helperLimit, timeoutMs: 15000 }),
     ...(cursorSecret ? { cursorSecret } : {}),
   });
   return createTaskController({
@@ -360,22 +334,9 @@ function createConfiguredTaskController(config) {
   });
 }
 
-// 仅在进入旧 Shell 兼容路径时清理旧进程追踪；幂等；不越权删句柄表/清场所有任务。
-async function serviceShutdown() {
-  if (serviceShutdownInvoked) return;
-  serviceShutdownInvoked = true;
-  if (!shellPathInvoked) return;
-  const mod = require(path.join(PLUGIN_DIR, 'Kernel', 'process-tree.js'));
-  if (typeof mod.killTrackedDetachedChildren === 'function') {
-    await mod.killTrackedDetachedChildren();
-  }
-}
-
 function buildServices(controller) {
   const services = {
-    getLegacyStateStore,
     shutdown: async () => {
-      await serviceShutdown();
       if (taskController) {
         const c = taskController;
         taskController = null;
@@ -468,7 +429,6 @@ function ensureInitialized(config) {
       // 原生可用，但确定性任务后端未启动。两种原因：
       //   (a) taskController.enabled!==true（未启用）；
       //   (b) 已启用但装配抛错（上面已 closeShellGate）。
-      // (b) 不得被 (a) 的 legacy-optin 分支掩盖：仅当配置未启用（非装配失败）时才有 opt-in 可选。
       const shellAssemblyFailed = (shellGateMode === 'gated');
       if (!shellAssemblyFailed) {
         closeShellGate(
@@ -604,12 +564,11 @@ function shutdown() {
       try { await runtime.shutdown(); } catch (e) { /* 清理可 reject，但关闭状态不复活 */ throw e; }
     }
     runtime = null;
-    lazyStateStore = null;
     taskController = null; // 组合引用释放（未初始化实例无已打开资源：构造不连总线/不建库）
     // E-10：清理本模块自身的 require 缓存。宿主热重载「shutdown → require → initialize」
     // 的第二步因此得到全新实例（模块级状态随新实例整体归零），而非拿回本已封闭的旧实例。
     // closed 的单向语义不变：本实例引用仍拒绝一切调用，只是不再充当后代的缓存来源。
-    // 其余模块级标志（shellPathInvoked / serviceShutdownInvoked 等）无需在此重置——
+    // 其余模块级标志（shellGateMode / shellGateReason 等）无需在此重置——
     // 它们属于「实例状态」，随新实例自然归零。
     delete require.cache[__filename];
   })();

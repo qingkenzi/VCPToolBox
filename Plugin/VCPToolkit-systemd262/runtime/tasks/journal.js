@@ -221,12 +221,20 @@ function createJournalReader(options) {
       const jc = raw.journalCursor;
       const buf = raw.message instanceof Buffer ? raw.message : Buffer.from(String(raw.message ?? ''), 'utf8');
       const rawEnc = raw.encoding === 'non-utf8' ? 'non-utf8' : 'utf8';
+      const budget = Math.min(lim.maxMessageBytes, lim.maxBytes - spent);
+      if (budget <= 0) { partial = 'limit'; breakJc = jc; break; }
+      // 本窗口已有完整记录且下一条（含拼行换行符 +1 字节）超剩余预算：在记录边界收手留给下一窗，
+      // 避免把正常行腰斩或因换行符累计擦线触发宿主外层截断；
+      // 仅当本条是窗口首条（records.length === 0）且单行超限时才分片续读。
+      if (records.length > 0 && (buf.length + 1) > budget) {
+        partial = 'limit';
+        breakJc = jc;
+        break;
+      }
       resumeJc = jc;
       // 若这是本窗口首条记录且游标带着同一 jc 的续读偏移，从该偏移继续
       let off = (records.length === 0 && start && start.jc === jc && start.off > 0) ? start.off : 0;
       resumeOff = off;
-      const budget = Math.min(lim.maxMessageBytes, lim.maxBytes - spent);
-      if (budget <= 0) { partial = 'limit'; breakJc = jc; break; }
       const sliced = sliceMessage(buf, off, budget);
       cut = sliced.cut;
       const chunk = sliced.chunk;
@@ -235,7 +243,7 @@ function createJournalReader(options) {
         ? 'non-utf8'
         : (cut ? 'utf8-partial' : 'utf8');
       records.push({ journalCursor: jc, message: chunk, encoding: enc, cut, realtime: raw.realtime });
-      spent += chunk.length;
+      spent += chunk.length + 1;
       if (cut) {
         // 本条还有剩余：剩余位于 (jc, nextStart)，游标带此偏移续读。
         // 分片（无论由 maxBytes 还是 maxMessageBytes 触发）都意味着本窗口没读完：
