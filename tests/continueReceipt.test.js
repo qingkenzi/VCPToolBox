@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const ToolExecutor = require('../modules/vcpLoop/toolExecutor');
 const toolCallRecordStore = require('../modules/toolCallRecordStore');
+const { attachHostProjection } = require('../Plugin/VCPToolkit-systemd262/runtime/ai-projection');
 
 function makeExecutorStub() {
     const stub = Object.create(ToolExecutor.prototype);
@@ -45,7 +46,8 @@ test('ContinueReceipt 旁路凭票已彻底退役，标准 nextAction 保持单�
         }
     };
 
-    const processed = executor._processResult('VCPToolkit-systemd262', mockReceipt);
+    const projected = attachHostProjection({ status: 'success', result: mockReceipt });
+    const processed = executor._processResult('VCPToolkit-systemd262', projected.result);
     const headerText = processed.contentForAI[0].text;
     const parsedHeader = JSON.parse(headerText.slice(headerText.indexOf('\n') + 1));
     assert.equal(parsedHeader.data.nextAction.receiptRef, undefined);

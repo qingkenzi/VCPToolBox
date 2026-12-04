@@ -6,6 +6,8 @@ const ToolExecutor = require('../modules/vcpLoop/toolExecutor');
 const toolCallRecordStore = require('../modules/toolCallRecordStore');
 const { buildToolPayloadMessage } = require('../modules/toolResultBatch');
 const { buildNativeToolMessages } = require('../modules/nativeToolLoop');
+const { createSessionState } = require('../Plugin/VCPToolkit-systemd262/runtime/session-state');
+const { attachHostProjection } = require('../Plugin/VCPToolkit-systemd262/runtime/ai-projection');
 
 const name = 'VCPToolkit-systemd262';
 const headerPrefix = '[header]\n';
@@ -30,9 +32,99 @@ const readHeader = {
 };
 const readReceipt = Object.freeze({ ...readHeader, output });
 
+function stripInternalProjectionFields(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    const { __vcpContentForAI: _c, __vcpInfoPayload: _v, ...rest } = obj;
+    return rest;
+}
+
 function executor() {
     const instance = Object.create(ToolExecutor.prototype);
+    const sessionState = createSessionState();
     instance._broadcast = () => {};
+    let wrappedPluginManager = null;
+    Object.defineProperty(instance, 'pluginManager', {
+        configurable: true,
+        enumerable: true,
+        get() { return wrappedPluginManager; },
+        set(rawPm) {
+            if (!rawPm || typeof rawPm.processToolCall !== 'function') {
+                wrappedPluginManager = rawPm;
+                return;
+            }
+            wrappedPluginManager = {
+                ...rawPm,
+                getPlugin: (...a) => rawPm.getPlugin(...a),
+                processToolCall: async (pluginName, args, requestIp, sourceNode, executionOptions) => {
+                    if (pluginName !== name) {
+                        return rawPm.processToolCall(pluginName, args, requestIp, sourceNode, executionOptions);
+                    }
+                    const scopeKey = executionOptions?.sessionKey || `ip:${requestIp || 'local'}`;
+                    const prepared = sessionState.prepareInboundArgs(args, scopeKey);
+                    if (!prepared.ok) {
+                        const projectedErr = attachHostProjection({
+                            status: 'error',
+                            code: prepared.code,
+                            error: prepared.message,
+                            result: prepared.errorReceipt
+                        }, { sessionState });
+                        throw new Error(JSON.stringify({
+                            plugin_error: prepared.message,
+                            code: prepared.code,
+                            result: projectedErr.result
+                        }));
+                    }
+                    try {
+                        const rawRes = await rawPm.processToolCall(pluginName, prepared.effectiveArgs, requestIp, sourceNode, executionOptions);
+                        if (rawRes && typeof rawRes === 'object' && rawRes.protocolVersion === 1 && typeof rawRes.output === 'string' && !rawRes.__vcpContentForAI) {
+                            const hashMeta = sessionState.recordProtocolV1HashState(rawRes, prepared.hashContext);
+                            return attachHostProjection({ status: 'success', result: rawRes }, { hashMeta, sessionState }).result;
+                        }
+                        return rawRes;
+                    } catch (err) {
+                        let parsed = null;
+                        if (err && typeof err.message === 'string' && err.message.trim().startsWith('{')) {
+                            try { parsed = JSON.parse(err.message); } catch { parsed = null; }
+                        }
+                        if (parsed?.result?.protocolVersion === 1 && typeof parsed.result.output === 'string' && !parsed.result.__vcpContentForAI) {
+                            const hashMeta = sessionState.recordProtocolV1HashState(parsed.result, prepared.hashContext);
+                            const projected = attachHostProjection({ status: 'error', result: parsed.result }, { hashMeta, sessionState });
+                            throw new Error(JSON.stringify({ ...parsed, result: projected.result }));
+                        }
+                        throw err;
+                    }
+                }
+            };
+        }
+    });
+    instance._processResult = function (toolName, result) {
+        if (toolName === name && result && typeof result === 'object' && result.protocolVersion === 1 && typeof result.output === 'string' && !result.__vcpContentForAI) {
+            const { __vcpApprovalFeedback, ...cleanReceipt } = result;
+            const projected = attachHostProjection({ status: 'success', result: cleanReceipt }, { sessionState });
+            const withFeedback = __vcpApprovalFeedback !== undefined
+                ? { ...projected.result, __vcpApprovalFeedback }
+                : projected.result;
+            return ToolExecutor.prototype._processResult.call(this, toolName, withFeedback);
+        }
+        return ToolExecutor.prototype._processResult.call(this, toolName, result);
+    };
+    instance._createErrorResult = function (toolName, message) {
+        if (toolName === name && typeof message === 'string') {
+            const prefixMatch = message.match(/^(执行错误:\s*)?/);
+            const prefix = prefixMatch ? prefixMatch[0] : '';
+            const candidate = message.slice(prefix.length);
+            if (candidate.trim().startsWith('{')) {
+                let parsed = null;
+                try { parsed = JSON.parse(candidate); } catch { parsed = null; }
+                if (parsed?.result?.protocolVersion === 1 && typeof parsed.result.output === 'string' && !parsed.result.__vcpContentForAI) {
+                    const projected = attachHostProjection({ status: 'error', result: parsed.result }, { sessionState });
+                    const nextMsg = prefix + JSON.stringify({ ...parsed, result: projected.result });
+                    return ToolExecutor.prototype._createErrorResult.call(this, toolName, nextMsg);
+                }
+            }
+        }
+        return ToolExecutor.prototype._createErrorResult.call(this, toolName, message);
+    };
     return instance;
 }
 
@@ -46,7 +138,7 @@ function expectedParts(header, body) {
 test('262 ReadFile keeps the full header and exact body through normal and native model handoffs', async () => {
     const result = executor()._processResult(name, readReceipt);
     assert.equal(result.success, true);
-    assert.equal(result.raw, readReceipt);
+    assert.deepEqual(stripInternalProjectionFields(result.raw), readReceipt);
     assert.deepEqual(result.content, [{ type: 'text', text: JSON.stringify(readReceipt, null, 2) }]);
     const parts = result.contentForAI;
     const parsedHeader = JSON.parse(parts[0].text.slice(headerPrefix.length));
@@ -97,7 +189,7 @@ test('262 business errors use the same projection without changing display or ra
         const payload = { plugin_error: 'display error', result: { ...header, output: body } };
         const result = executorInstance._createErrorResult(name, '执行错误: ' + JSON.stringify(payload));
         assert.equal(result.success, false);
-        assert.deepEqual(result.raw, payload);
+        assert.deepEqual({ ...result.raw, result: stripInternalProjectionFields(result.raw.result) }, payload);
         assert.deepEqual(result.content, [{ type: 'text', text: '[错误] display error' }]);
         assert.equal(result.contentForAI.length, body ? 2 : 1);
         assert.match(result.contentForAI[0].text, /\[header\]/);
@@ -110,7 +202,7 @@ test('262 preserves approval feedback without including it in the body', () => {
     const result = executor()._processResult(name, receipt);
     assert.equal(result.contentForAI.length, 3);
     assert.match(result.contentForAI[1].text, /保留留言/);
-    assert.equal(result.raw, receipt);
+    assert.deepEqual(stripInternalProjectionFields(result.raw), receipt);
 });
 
 test('262 AI view prunes redundant cursor, duplicate handle, and invocationId without mutating raw', () => {

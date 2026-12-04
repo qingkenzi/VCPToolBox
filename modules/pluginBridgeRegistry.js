@@ -299,7 +299,8 @@ function createDefaultExecutionBridgeRegistry() {
             const directContext = {
                 requestIp: context.requestIp,
                 sourceNode: context.sourceNode,
-                pluginName: context.toolName
+                pluginName: context.toolName,
+                sessionKey: context.executionOptions?.sessionKey || null
             };
 
             if (plugin.requiresAdmin) {
