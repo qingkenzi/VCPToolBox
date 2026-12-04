@@ -1039,8 +1039,10 @@ class ToolExecutor {
             cursor: issueCursorAlias(nextData.nextAction.args.cursor)
           }
         };
-      } else if (nextData.cursor === null) {
+      } else if (nextData.cursor === null || nextData.nextAction?.kind === 'none' || nextData.nextAction?.kind === 'needs_operator') {
         delete nextData.cursor;
+      } else if (typeof nextData.cursor === 'string' && nextData.cursor) {
+        nextData.cursor = issueCursorAlias(nextData.cursor);
       }
       if (isTerminalComplete) {
         delete nextData.handle;
@@ -1131,6 +1133,12 @@ class ToolExecutor {
         const nextAct = { ...nextData.nextAction };
         delete nextAct.resubmitAllowed;
         delete nextAct.hint;
+        nextData.nextAction = nextAct;
+      } else if (nextData.nextAction && nextData.nextAction.kind === 'none') {
+        const nextAct = { ...nextData.nextAction };
+        if (nextAct.tool === null) delete nextAct.tool;
+        if (nextAct.args === null) delete nextAct.args;
+        if (nextAct.resubmitAllowed === false) delete nextAct.resubmitAllowed;
         nextData.nextAction = nextAct;
       }
       if (
@@ -1338,14 +1346,18 @@ class ToolExecutor {
         if (nextTask.termination === 'not_requested') {
           delete nextTask.termination;
         }
-        if (isTerminalComplete || headerFields.data?.nextAction?.args?.handle) {
+        const isTerminalNoNextAction =
+          (receipt.tool === 'ShellRun' || receipt.tool === 'ShellAwait') &&
+          headerFields.data?.nextAction?.kind === 'none' &&
+          nextTask.complete === true;
+        if (isTerminalComplete || isTerminalNoNextAction || headerFields.data?.nextAction?.args?.handle) {
           delete nextTask.handle;
         } else if (typeof nextTask.handle === 'string' && nextTask.handle) {
           nextTask.handle = issueHandleAlias(nextTask.handle);
         }
         if (
           (receipt.tool === 'ShellRun' || receipt.tool === 'ShellAwait') &&
-          headerFields.data?.nextAction?.kind === 'reread' &&
+          (headerFields.data?.nextAction?.kind === 'reread' || headerFields.data?.nextAction?.kind === 'none') &&
           nextTask.complete === true
         ) {
           delete nextTask.complete;
@@ -1398,10 +1410,12 @@ class ToolExecutor {
         }
       } else if (nextError.code === 'NOT_FOUND') {
         const baseMsg = typeof nextError.message === 'string' ? nextError.message.trim() : '';
-        const guidance = '请核对路径是否存在；若需新建文件请改用 WriteFile。';
+        const guidance = receipt.tool === 'Search'
+          ? '请核对搜索路径是否存在。'
+          : '请核对路径是否存在；若需新建文件请改用 WriteFile。';
         if (!baseMsg) {
           nextError.message = guidance;
-        } else if (!baseMsg.includes('WriteFile') && !baseMsg.includes('核对路径')) {
+        } else if (!baseMsg.includes('WriteFile') && !baseMsg.includes('核对路径') && !baseMsg.includes('搜索路径')) {
           nextError.message = `${baseMsg} ${guidance}`;
         }
       }
@@ -1411,7 +1425,10 @@ class ToolExecutor {
         headerFields = { ...headerFields, error: nextError };
       }
     }
-    if (output === '' && (Boolean(headerFields.error) || isTerminalFailed || (receipt.tool !== 'ShellRun' && receipt.tool !== 'ShellAwait'))) {
+    const isEmptyPendingShell = (receipt.tool === 'ShellRun' || receipt.tool === 'ShellAwait')
+      && headerFields.meta?.complete === false
+      && (headerFields.meta?.partialReason === 'timeout' || headerFields.data?.records === 0);
+    if (output === '' && (Boolean(headerFields.error) || isTerminalFailed || isEmptyPendingShell || (receipt.tool !== 'ShellRun' && receipt.tool !== 'ShellAwait'))) {
       omitEmptyOutput = true;
     }
     let alert = '';

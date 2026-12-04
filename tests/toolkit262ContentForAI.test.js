@@ -1386,6 +1386,39 @@ test('262 strips ShellKill confirmed CANCELLED error, omits paging task.complete
     assert.equal(pagingHeader.meta.complete, false);
     assert.equal(pagingShell.raw.task.complete, true);
 
+    // 2b. ShellAwait(tail) 终态（nextAction.kind=none 且 task.complete=true）：
+    //     同步收敛 task.complete、终态 task.handle 及 nextAction 空壳样板，raw 保持不变
+    const tailShell = inst._processResult(name, {
+        protocolVersion: 1,
+        tool: 'ShellAwait',
+        status: 'success',
+        data: {
+            records: 40,
+            exitCode: 0,
+            nextAction: {
+                kind: 'none',
+                tool: null,
+                args: null,
+                resubmitAllowed: false,
+                hint: '已返回尾部输出（头部已跳过）。'
+            }
+        },
+        task: { state: 'succeeded', handle: 'sh-tail-1', complete: true },
+        meta: { complete: false, partialReason: 'limit' },
+        output: 'tail-line-1\ntail-line-2'
+    });
+    const tailHeader = JSON.parse(tailShell.contentForAI[0].text.slice(headerPrefix.length));
+    assert.equal(tailHeader.task.state, 'succeeded');
+    assert.equal(tailHeader.task.complete, undefined);
+    assert.equal(tailHeader.task.handle, undefined);
+    assert.deepEqual(tailHeader.data.nextAction, {
+        kind: 'none',
+        hint: '已返回尾部输出（头部已跳过）。'
+    });
+    assert.equal(tailShell.raw.task.complete, true);
+    assert.equal(tailShell.raw.task.handle, 'sh-tail-1');
+    assert.equal(tailShell.raw.data.nextAction.tool, null);
+
     // 3. NOT_FOUND 错误：补齐极短恢复指引，不新增 recovery 对象，raw 不变
     const notFoundRes = inst._createErrorResult(name, JSON.stringify({
         plugin_error: 'not found',
@@ -1405,6 +1438,68 @@ test('262 strips ShellKill confirmed CANCELLED error, omits paging task.complete
     assert.equal(notFoundHeader.error.retryable, undefined);
     assert.match(notFoundHeader.error.message, /请核对路径是否存在.*WriteFile/);
     assert.equal(notFoundRes.raw.result.error.message, 'The file or path was not found.');
+
+    // 4. Search 的 NOT_FOUND 不误推 WriteFile
+    const searchNotFoundRes = inst._createErrorResult(name, JSON.stringify({
+        plugin_error: 'not found',
+        result: {
+            protocolVersion: 1,
+            tool: 'Search',
+            status: 'error',
+            data: {},
+            error: { code: 'NOT_FOUND', message: 'The file or path was not found.', retryable: false },
+            meta: { complete: true },
+            output: ''
+        }
+    }));
+    const searchNotFoundHeader = JSON.parse(searchNotFoundRes.contentForAI[0].text.slice(headerPrefix.length));
+    assert.equal(searchNotFoundHeader.error.code, 'NOT_FOUND');
+    assert.match(searchNotFoundHeader.error.message, /请核对搜索路径是否存在/);
+    assert.doesNotMatch(searchNotFoundHeader.error.message, /WriteFile/);
+});
+
+test('262 strips residual raw cursor on non-continuable actions and omits empty pending shell output', () => {
+    const inst = executor();
+
+    // 1. nextAction.kind=none/needs_operator 时剥离残余裸 cursor，不向模型面泄漏 v1.eyJ...
+    const rawCursor = 'v1.eyJ2IjoxLCJoIjoic2gtY2xvc2luZyJ9.sig';
+    const closingFallback = inst._processResult(name, {
+        protocolVersion: 1,
+        tool: 'ShellRun',
+        status: 'success',
+        data: {
+            handle: 'sh-closing-1',
+            cursor: rawCursor,
+            records: 0,
+            nextAction: { kind: 'none', tool: null, args: null, resubmitAllowed: false, hint: '控制器已关闭' }
+        },
+        task: { state: 'running', handle: 'sh-closing-1', complete: false },
+        meta: { complete: false, partialReason: 'unknown' },
+        output: ''
+    });
+    const closingHeader = JSON.parse(closingFallback.contentForAI[0].text.slice(headerPrefix.length));
+    assert.equal(closingHeader.data.cursor, undefined);
+    assert.equal(closingFallback.contentForAI.length, 1);
+    assert.equal(closingFallback.raw.data.cursor, rawCursor);
+
+    // 2. 无输出超时（partialReason=timeout 且 output=""）省略空 [output] 块
+    const emptyTimeout = inst._processResult(name, {
+        protocolVersion: 1,
+        tool: 'ShellAwait',
+        status: 'success',
+        data: {
+            handle: 'sh-timeout-1',
+            records: 0,
+            nextAction: { kind: 'await', tool: 'ShellAwait', args: { handle: 'sh-timeout-1', timeout: 60 } }
+        },
+        task: { state: 'running', handle: 'sh-timeout-1', complete: false },
+        meta: { complete: false, partialReason: 'timeout' },
+        output: ''
+    });
+    const timeoutHeader = JSON.parse(emptyTimeout.contentForAI[0].text.slice(headerPrefix.length));
+    assert.equal(timeoutHeader.data.records, 0);
+    assert.equal(timeoutHeader.data.nextAction.args.timeout, 60);
+    assert.equal(emptyTimeout.contentForAI.length, 1);
 });
 
 test('non-v1 protocol shapes retain existing raw rendering', () => {
