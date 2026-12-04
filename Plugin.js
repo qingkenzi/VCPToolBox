@@ -414,7 +414,7 @@ class PluginManager extends EventEmitter {
     }
 
     async _executeStaticPluginCommand(plugin) {
-        if (!plugin || plugin.pluginType !== 'static' || !plugin.entryPoint || !plugin.entryPoint.command) {
+        if (!plugin || plugin.pluginType !== 'static' || plugin.isDistributed || !plugin.entryPoint || !plugin.entryPoint.command) {
             console.error(`[PluginManager] Invalid static plugin or command for execution: ${plugin ? plugin.name : 'Unknown'}`);
             return Promise.reject(new Error(`Invalid static plugin or command for ${plugin ? plugin.name : 'Unknown'}`));
         }
@@ -591,7 +591,7 @@ class PluginManager extends EventEmitter {
         const activeStaticPluginNames = new Set();
         const activeLocalPlaceholderKeys = new Set();
         for (const plugin of this.plugins.values()) {
-            if (plugin.pluginType !== 'static') continue;
+            if (plugin.pluginType !== 'static' || plugin.isDistributed) continue;
 
             activeStaticPluginNames.add(plugin.name);
             const placeholderKeys = new Set(
@@ -666,7 +666,7 @@ class PluginManager extends EventEmitter {
     _cancelObsoleteStaticPluginJobs(activeStaticPluginNames = null) {
         const activeNames = activeStaticPluginNames || new Set(
             Array.from(this.plugins.values())
-                .filter(plugin => plugin.pluginType === 'static')
+                .filter(plugin => plugin.pluginType === 'static' && !plugin.isDistributed)
                 .map(plugin => plugin.name)
         );
 
