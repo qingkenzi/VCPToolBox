@@ -271,7 +271,6 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   const cleanupStats = { attempted: 0, reset: 0, failed: 0, skipped: 0 };
 
   // ── W2（Nova 改进 2026-10-09）：任务记录到期清扫（协议 §7「保留到清理期限」+ §13「资源到期清理」）──
-  // 现状缺陷：store.expireConfirmed 早已实现并导出，但生命周期内无任何触发点 → 7 天 TTL 从不生效。
   // 本清扫为生命周期驱动：initialize 后启动（unref 计时器），beginShutdown 停止；
   // 分页删除“已确认终态且过期”的任务行；失败不上浮（诊断走 stderr）。
   const EXPIRY_SWEEP_INTERVAL_MS = Number.isInteger(policy.expirySweepIntervalMs) && policy.expirySweepIntervalMs > 0

@@ -1,4 +1,5 @@
 'use strict';
+// 仅保留用于冻结的阶段一验收契约测试（docs/history/阶段一验收包/contract.test.cjs，受 check-delivery.cjs 门禁锁定）；生产路径零引用。
 // 唯一事实源原则：Shell 入口集合只在 runtime/result.js 定义一处，此处引用不复制。
 const { SHELL_TOOLS } = require('../result.js');
 

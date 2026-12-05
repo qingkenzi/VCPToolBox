@@ -593,12 +593,22 @@ function shutdown() {
     runtime = null;
     taskController = null; // 组合引用释放（未初始化实例无已打开资源：构造不连总线/不建库）
     sessionState.reset();
-    // E-10：清理本模块自身的 require 缓存。宿主热重载「shutdown → require → initialize」
-    // 的第二步因此得到全新实例（模块级状态随新实例整体归零），而非拿回本已封闭的旧实例。
+    // E-10：清理本插件目录内 JS/CJS 子模块的 require 缓存（显式跳过 node_modules 与 .node 原生扩展）。
+    // 宿主热重载「shutdown → require → initialize」时不仅入口归零，子模块变更也能同步生效，
+    // 同时避免重复加载 better-sqlite3 / fs-ext 等原生二进制触发异常。
     // closed 的单向语义不变：本实例引用仍拒绝一切调用，只是不再充当后代的缓存来源。
-    // 其余模块级标志（shellGateMode / shellGateReason 等）无需在此重置——
-    // 它们属于「实例状态」，随新实例自然归零。
-    delete require.cache[__filename];
+    const sep = require('node:path').sep;
+    const pluginPrefix = __dirname.endsWith(sep) ? __dirname : `${__dirname}${sep}`;
+    const nmSegment = `${sep}node_modules${sep}`;
+    for (const key of Object.keys(require.cache)) {
+      if (key === __filename) {
+        delete require.cache[key];
+        continue;
+      }
+      if (!key.startsWith(pluginPrefix)) continue;
+      if (key.includes(nmSegment) || key.endsWith('.node')) continue;
+      delete require.cache[key];
+    }
   })();
   shutdownPromise = p;
   return p;
