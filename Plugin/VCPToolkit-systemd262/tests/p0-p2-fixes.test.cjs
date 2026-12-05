@@ -17,7 +17,7 @@ const path = require('node:path');
 
 const { buildTransientSpec } = require('../runtime/tasks/spec.js');
 const { decodeShellAwaitArgs, createShellAdapters } = require('../runtime/adapters/shell.js');
-const { DEFAULTS } = require('../runtime/tasks/results.js');
+const { DEFAULTS, AGENT_DATA_KEYS, cgroupCpuUsageMs } = require('../runtime/tasks/results.js');
 const { createTaskController } = require('../runtime/tasks/controller.js');
 const { createJournalReader } = require('../runtime/tasks/journal.js');
 const { normalizeProtocolV1 } = require('../runtime/result.js');
@@ -342,4 +342,154 @@ test('P0-2: journal.readWindow 优先在记录边界收手，仅单行本身超�
   assert.equal(t2.code, 'OK_END');
   assert.equal(t2.records.length, 1);
   assert.equal(t2.records[0].journalCursor, 'jc-t2');
+});
+
+// ───────────────────────── 262opt-1~4（2026-12-05 实战优化回归） ─────────────────────────
+
+test('262opt-1: journal.readWindow 与 controller 在 limit 分页时透传 remainingLines/remainingBytes，读尽省略', async (t) => {
+  const identity = { handle: HANDLE, installId: 'inst-p0p2', bootId: BOOT, unit: UNIT, systemdInvocationId: INVOCATION };
+  const recs = [
+    { journalCursor: 'jc-r1', message: Buffer.from('a'.repeat(30)), encoding: 'utf8' },
+    { journalCursor: 'jc-r2', message: Buffer.from('b'.repeat(20)), encoding: 'utf8' },
+    { journalCursor: 'jc-r3', message: Buffer.from('c'.repeat(15)), encoding: 'utf8' },
+  ];
+  const reader = createJournalReader({
+    backend: {
+      async read({ startJournalCursor }) {
+        const idx = startJournalCursor ? recs.findIndex((r) => r.journalCursor === startJournalCursor) : 0;
+        return { records: idx >= 0 ? recs.slice(idx) : [], endOfLog: true };
+      },
+    },
+  });
+  const w1 = await reader.readWindow(identity, null, { maxRecords: 10, maxBytes: 40, maxMessageBytes: 1024 });
+  assert.equal(w1.code, 'OK_LIMIT');
+  assert.equal(w1.remainingLines, 2);
+  assert.equal(w1.remainingBytes, 35);
+  const w2 = await reader.readWindow(identity, w1.nextCursor, { maxRecords: 10, maxBytes: 200, maxMessageBytes: 1024 });
+  assert.equal(w2.code, 'OK_END');
+  assert.equal(w2.remainingLines, undefined);
+  assert.equal(w2.remainingBytes, undefined);
+
+  const f = makeFixture(t, {
+    initial: makeRow({ state: 'succeeded' }),
+    readWindow: async () => ({
+      code: 'OK_LIMIT',
+      records: [{ journalCursor: 'jc-r1', message: Buffer.from('line1'), encoding: 'utf8', cut: false }],
+      nextCursor: encodeCursor({ h: HANDLE, b: BOOT, i: INVOCATION, jc: 'jc-r2', off: 0, n: 1 }),
+      complete: false,
+      partialReason: 'limit',
+      remainingLines: 2,
+      remainingBytes: 35,
+    }),
+  });
+  const res = await f.call('ShellAwait', { handle: HANDLE, timeout: 1 });
+  assert.equal(res.data.remainingLines, 2);
+  assert.equal(res.data.remainingBytes, 35);
+});
+
+test('262opt-2: journal 剥离 UTF-8 ANSI CSI 序列；spec 注入 NO_COLOR/TERM 并合并 extraPath', async () => {
+  const identity = { handle: HANDLE, installId: 'inst-p0p2', bootId: BOOT, unit: UNIT, systemdInvocationId: INVOCATION };
+  const reader = createJournalReader({
+    backend: {
+      async read() {
+        return {
+          records: [
+            { journalCursor: 'jc-a1', message: Buffer.from('\x1b[31;1mERR\x1b[0m ok', 'utf8'), encoding: 'utf8' },
+            { journalCursor: 'jc-a2', message: Buffer.from([0x1b, 0x5b, 0x33, 0x31, 0x6d, 0xff]), encoding: 'non-utf8' },
+          ],
+          endOfLog: true,
+        };
+      },
+    },
+  });
+  const w = await reader.readWindow(identity, null, { maxRecords: 10, maxBytes: 1024, maxMessageBytes: 1024 });
+  assert.equal(w.records[0].message.toString('utf8'), 'ERR ok');
+  assert.equal(w.records[1].encoding, 'non-utf8');
+  assert.equal(w.records[1].message[0], 0x1b);
+
+  const spec = buildTransientSpec(
+    { installId: 'inst-p0', handle: 'sh-p0', unit: 'vcp-task-p0.service', bootId: 'boot-p0', command: 'echo hi' },
+    { extraPath: '/opt/custom/bin' },
+    { cwd: '/tmp', helperPath: '/tmp/h', helperReceiptDir: '/tmp/r' },
+  );
+  const envProp = spec.properties.get('Environment');
+  assert.ok(envProp && Array.isArray(envProp.value));
+  assert.ok(envProp.value.includes('NO_COLOR=1'));
+  assert.ok(envProp.value.includes('TERM=dumb'));
+  assert.ok(envProp.value.some((v) => v.startsWith('PATH=/opt/custom/bin')));
+});
+
+test('262opt-3: cgroupCpuUsageMs 读取 cpu.stat，空超时心跳透传 elapsedSec 与 cpuMs', async (t) => {
+  const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp-cg-'));
+  const cgDir = path.join(fakeRoot, 'vcp.slice', 'test.service');
+  fs.mkdirSync(cgDir, { recursive: true });
+  fs.writeFileSync(path.join(cgDir, 'cpu.stat'), 'usage_usec 1234567\nuser_usec 1000000\n');
+  t.after(() => fs.rmSync(fakeRoot, { recursive: true, force: true }));
+  assert.equal(cgroupCpuUsageMs('/vcp.slice/test.service', { root: fakeRoot }), 1234);
+  assert.equal(cgroupCpuUsageMs('/vcp.slice/missing', { root: fakeRoot }), null);
+
+  let tick = 1000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp-hb-'));
+  const row = makeRow({ state: 'running', created_at: Date.now() - 5000 });
+  const ctrl = createTaskController({
+    store: {
+      async open() {}, async close() {},
+      async getTask() { return { task: { ...row } }; },
+      async listUnresolved() { return { tasks: [] }; },
+    },
+    client: {
+      async connect() {}, async probe() { return { ok: true }; }, async disconnect() {},
+      async subscribe() { return () => {}; }, async resetFailed() {},
+      async inspect() { return { unit: UNIT, activeState: 'active', subState: 'running', controlGroup: '/vcp.slice/test.service' }; },
+      async start() { throw new Error('must not start'); },
+      async stop() { throw new Error('must not stop'); },
+    },
+    reader: { async readWindow() { return { code: 'OK_END', records: [], nextCursor: null, complete: true }; } },
+    monotonicNow: () => { tick += 5000; return tick; },
+    cgroupRoot: fakeRoot,
+    policy: { unitPrefix: 'vcp-g0-', installId: row.install_id, bootId: BOOT, helperPath: path.join(dir, 'h'), helperReceiptDir: dir },
+  });
+  t.after(async () => {
+    try { await ctrl.shutdown(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  const r = await ctrl.awaitTask({ handle: HANDLE, timeout: 1 });
+  assert.equal(r.meta.partialReason, 'timeout');
+  assert.ok(Number.isInteger(r.data.elapsedSec) && r.data.elapsedSec >= 4);
+  assert.equal(r.data.cpuMs, 1234);
+});
+
+test('262opt-4: REQUEST_CONFLICT 透传 existingHandle/existingState，DRC 白名单包含全部新增键', async (t) => {
+  for (const k of ['remainingLines', 'remainingBytes', 'elapsedSec', 'cpuMs', 'existingHandle', 'existingState']) {
+    assert.equal(AGENT_DATA_KEYS.has(k), true, `AGENT_DATA_KEYS missing ${k}`);
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp-conf-'));
+  const ctrl = createTaskController({
+    store: {
+      async open() {}, async close() {},
+      async listUnresolved() { return { tasks: [] }; },
+      async createIntent() { const e = new Error('conflict'); e.code = 'REQUEST_CONFLICT'; throw e; },
+      async lookupRequest() { return { kind: 'found', handle: 'sh-old-1', task: { handle: 'sh-old-1', state: 'succeeded' } }; },
+    },
+    client: {
+      async connect() {}, async probe() { return { ok: true }; }, async disconnect() {},
+      async subscribe() { return () => {}; }, async resetFailed() {},
+      async inspect() { return null; },
+      async start() { throw new Error('must not start'); },
+      async stop() { throw new Error('must not stop'); },
+    },
+    reader: { async readWindow() { return { code: 'OK_END', records: [], nextCursor: null, complete: true }; } },
+    policy: { unitPrefix: 'vcp-g0-', installId: 'inst-p0p2', bootId: BOOT, helperPath: path.join(dir, 'h'), helperReceiptDir: dir },
+  });
+  t.after(async () => {
+    try { await ctrl.shutdown(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  await ctrl.initialize();
+  const r = await ctrl.run({ command: 'echo new', requestId: 'req-dup-1' });
+  assert.equal(r.status, 'error');
+  assert.equal(r.error.code, 'CONFLICT');
+  assert.equal(r.data.existingHandle, 'sh-old-1');
+  assert.equal(r.data.existingState, 'succeeded');
+  assert.match(r.error.message, /sh-old-1/);
+  assert.equal(r.data.nextAction.kind, 'needs_operator');
+  assert.equal(r.data.nextAction.resubmitAllowed, false);
 });

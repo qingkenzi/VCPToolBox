@@ -230,8 +230,22 @@ class SystemdManager {
       }
     };
 
+    // systemd 262+ 接口迁移兼容：ControlGroup / MainPID 已从 Unit 接口移至 Service 接口。
+    // 老版本（≤261）挂在 Unit；新版本在 Unit 上直接 UnknownProperty。
+    // 策略：先试 Unit（老版本零额外请求），失败再回退 Service（新版本），并清掉 Unit 侧 missing 误报。
+    // 该兼容对 cpuMs 活性心跳与 B-5「cgroup 未回收不得宣称 cancelled」护栏均为必需。
+    const CROSS_IFACE_PROPS = new Set(['ControlGroup', 'MainPID']);
+    const getUnitProp = async (name) => {
+      const v = await get(UNIT_IFACE, name);
+      if (v !== undefined || !CROSS_IFACE_PROPS.has(name)) return v;
+      const missKey = `${UNIT_IFACE}.${name}`;
+      const idx = missing.indexOf(missKey);
+      if (idx >= 0) missing.splice(idx, 1);
+      return get(SERVICE_IFACE, name);
+    };
+
     const reads = [];
-    for (const n of unitProps) reads.push(get(UNIT_IFACE, n));
+    for (const n of unitProps) reads.push(getUnitProp(n));
     for (const n of serviceProps) reads.push(get(SERVICE_IFACE, n));
     const values = await Promise.all(reads);
 

@@ -206,6 +206,35 @@ function classifyStartError(err) {
   return 'uncertain';
 }
 
+/**
+ * A①（2026-12-05 fail-open 审计）：判断 inspect 失败是否属「传输层瞬态故障」。
+ *
+ * 背景：清理链（runCleanupQueue）原先对所有 inspect 异常一律 `settled = true`，
+ * 注释写的是「unit 已 GC / 暂不可读：视为已无需清理」。但 D-Bus 瞬时故障
+ * （TIMEOUT / 连接断开 / 调用中止）同样会落进同一个 catch，被误判为
+ * 「unit 已消失、无需清理」→ 残留 unit 就此漏清。
+ *
+ * 判据反转（保守优先）：**只在明确是瞬态故障时**才返回 true（保持未收尾、走有界重试）；
+ * 其余未知错误维持既有宽容行为（视为幂等成功），避免收紧过度引发新的重试风暴。
+ *
+ * @param {any} err inspect 抛出的错误
+ * @returns {boolean} true = 瞬态故障，不得当作「unit 已消失」
+ */
+function isTransientInspectError(err) {
+  if (!err) return false;
+  const code = err.code;
+  if (code === 'TIMEOUT' || code === 'CONNECTION_CLOSED' || code === 'RUNTIME_CLOSED' || code === 'ABORTED') {
+    return true;
+  }
+  const name = typeof err.name === 'string' ? err.name : '';
+  if (/^org\.freedesktop\.DBus\.Error\.(NoReply|Disconnected|Timeout|NoNetwork|LimitedResources|FileNotFound)$/.test(name)) {
+    return true;
+  }
+  const msg = typeof err.message === 'string' ? err.message : '';
+  if (/timed out|connection (is )?closed|disconnected/i.test(msg)) return true;
+  return false;
+}
+
 // ────────────────────────────── §2.3 结果构造（纯） ──────────────────────────────
 
 /** C5：needs_operator 的 hint 不得包含"继续动作/重提"指引（契约级 fail-closed）。 */
@@ -237,6 +266,16 @@ const AGENT_DATA_KEYS = new Set([
   // （127=命令不存在→不重试；137=OOM→可重试），故登记为模型面。
   'exitCode',
   'signal',
+  // 262 实战优化（2026-12-05）：
+  // - remainingLines / remainingBytes：limit 分页剩余体量，辅助决策续翻还是直切 tail；
+  // - elapsedSec / cpuMs：长任务空超时活性心跳，区分正常推进与假死挂起；
+  // - existingHandle / existingState：CONFLICT 撞键时原任务摘要，辅助决策对账还是换新键。
+  'remainingLines',
+  'remainingBytes',
+  'elapsedSec',
+  'cpuMs',
+  'existingHandle',
+  'existingState',
 ]);
 
 /**
@@ -519,6 +558,26 @@ function cgroupPopulated(controlGroup, opts = {}) {
 }
 
 /**
+ * 262 实战优化（2026-12-05）：读取 unit 的 cgroup v2 累计 CPU 耗时（毫秒，纯函数可注入 fs/root）。
+ * 读 `<cgroupRoot><controlGroup>/cpu.stat` 中的 `usage_usec`，不可用或缺失时返回 null。
+ */
+function cgroupCpuUsageMs(controlGroup, opts = {}) {
+  const fsMod = opts.fs || require('node:fs');
+  const root = typeof opts.root === 'string' && opts.root.length > 0 ? opts.root.replace(/\/+$/, '') : '/sys/fs/cgroup';
+  if (typeof controlGroup !== 'string' || controlGroup.length === 0 || controlGroup[0] !== '/') return null;
+  let text;
+  try {
+    text = fsMod.readFileSync(`${root}${controlGroup}/cpu.stat`, 'utf8');
+  } catch {
+    return null;
+  }
+  const m = /^usage_usec\s+(\d+)\s*$/m.exec(text);
+  if (!m) return null;
+  const usec = Number(m[1]);
+  return Number.isFinite(usec) && usec >= 0 ? Math.floor(usec / 1000) : null;
+}
+
+/**
  * W1（Nova 改进 2026-10-09）：Shell 终止事实 → 模型面字段（协议 §4“保留退出码与有效输出”）。
  *
  * 源 = reducer 落库的 exit_kind / exit_status（§6 receipt 值域契约）：
@@ -560,6 +619,8 @@ module.exports = {
   snapshotEvidenceFromUnit,
   demoteCancelled,
   cgroupPopulated,
+  cgroupCpuUsageMs,
+  isTransientInspectError,
   exitFactsFor,
   DEFAULTS,
   SIGNAL_BY_NUMBER,

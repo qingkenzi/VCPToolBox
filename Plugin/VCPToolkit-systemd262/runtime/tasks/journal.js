@@ -40,8 +40,19 @@ function fail(code, message) {
   throw e;
 }
 
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
 function isUtf8(buf) {
   return Buffer.compare(Buffer.from(buf.toString('utf8'), 'utf8'), buf) === 0;
+}
+
+/** 归一化单条记录为 Buffer；对 UTF-8 文本剥离 ANSI CSI 色彩/控制序列（非 UTF-8 保持原字节）。 */
+function normalizeMessageBuf(raw) {
+  const b = raw.message instanceof Buffer ? raw.message : Buffer.from(String(raw.message ?? ''), 'utf8');
+  if (raw.encoding !== 'non-utf8' && b.includes(0x1b) && isUtf8(b)) {
+    return Buffer.from(b.toString('utf8').replace(ANSI_CSI_RE, ''), 'utf8');
+  }
+  return b;
 }
 
 /**
@@ -215,20 +226,27 @@ function createJournalReader(options) {
     let breakJc = null;                      // 预算在记录边界用尽时，本批第一条未消费记录
     let cut = false;                         // 本窗口是否有记录被分片（同记录续读标志）
 
-    for (const raw of out.records || []) {
-      if (records.length >= lim.maxRecords) { partial = 'limit'; breakJc = raw.journalCursor; break; }
-      if (spent >= lim.maxBytes) { partial = 'limit'; breakJc = raw.journalCursor; break; }
+    const rawList = out.records || [];
+    let remainingLines = 0;
+    let remainingBytes = 0;
+    let unconsumedStartIdx = -1;
+
+    for (let rawIdx = 0; rawIdx < rawList.length; rawIdx += 1) {
+      const raw = rawList[rawIdx];
+      if (records.length >= lim.maxRecords) { partial = 'limit'; breakJc = raw.journalCursor; unconsumedStartIdx = rawIdx; break; }
+      if (spent >= lim.maxBytes) { partial = 'limit'; breakJc = raw.journalCursor; unconsumedStartIdx = rawIdx; break; }
       const jc = raw.journalCursor;
-      const buf = raw.message instanceof Buffer ? raw.message : Buffer.from(String(raw.message ?? ''), 'utf8');
+      const buf = normalizeMessageBuf(raw);
       const rawEnc = raw.encoding === 'non-utf8' ? 'non-utf8' : 'utf8';
       const budget = Math.min(lim.maxMessageBytes, lim.maxBytes - spent);
-      if (budget <= 0) { partial = 'limit'; breakJc = jc; break; }
+      if (budget <= 0) { partial = 'limit'; breakJc = jc; unconsumedStartIdx = rawIdx; break; }
       // 本窗口已有完整记录且下一条（含拼行换行符 +1 字节）超剩余预算：在记录边界收手留给下一窗，
       // 避免把正常行腰斩或因换行符累计擦线触发宿主外层截断；
       // 仅当本条是窗口首条（records.length === 0）且单行超限时才分片续读。
       if (records.length > 0 && (buf.length + 1) > budget) {
         partial = 'limit';
         breakJc = jc;
+        unconsumedStartIdx = rawIdx;
         break;
       }
       resumeJc = jc;
@@ -252,10 +270,21 @@ function createJournalReader(options) {
         //（主审实测复现 2026-09-25，对应审核报告 P0-2 / P1-3）。
         resumeOff = nextStart;
         partial = 'limit';
+        remainingLines += 1;
+        remainingBytes += Math.max(0, buf.length - nextStart);
+        unconsumedStartIdx = rawIdx + 1;
         break; // 本次窗口只取一片，避免把同一条巨行一次性塞满窗口
       }
       // 本条已完整消费：偏移移到本条末尾（越过本条，交由后端推进下一条）
       resumeOff = buf.length;
+    }
+    if (unconsumedStartIdx >= 0 && unconsumedStartIdx < rawList.length) {
+      for (let i = unconsumedStartIdx; i < rawList.length; i += 1) {
+        const nb = normalizeMessageBuf(rawList[i]);
+        if (nb.length === 0) continue;
+        remainingLines += 1;
+        remainingBytes += nb.length;
+      }
     }
 
     const atEndNoPartial = !partial && out.endOfLog === true;
@@ -303,6 +332,7 @@ function createJournalReader(options) {
       nextCursor,
       complete: atEndNoPartial,
       partialReason: partial,
+      ...(partial === 'limit' ? { remainingLines, remainingBytes } : {}),
       encodingState: records.length ? records[records.length - 1].encoding : 'none',
       nextJournalCursor: out.nextJournalCursor,
     };

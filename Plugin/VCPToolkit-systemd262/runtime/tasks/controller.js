@@ -107,6 +107,8 @@ const {
   snapshotEvidenceFromUnit,
   demoteCancelled,
   cgroupPopulated,
+  cgroupCpuUsageMs,
+  isTransientInspectError,
   DEFAULTS,
   SIGNAL_BY_NUMBER,
   isPlainObject,
@@ -414,7 +416,12 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         try {
           const snap = await client.inspect({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
           if (snap && (snap.activeState === 'failed' || snap.activeState === 'inactive')) settled = true;
-        } catch { /* unit 已 GC / 暂不可读：视为已无需清理（幂等），不再重试 */ settled = true; }
+        } catch (inspectErr) {
+          // A①：传输层瞬态故障不得误判为「unit 已消失」，交由外层走有界重试。
+          if (isTransientInspectError(inspectErr)) throw inspectErr;
+          /* unit 已 GC / 非瞬态不可读：视为已无需清理（幂等），不再重试 */
+          settled = true;
+        }
         if (!settled) await new Promise((r) => { const t = setTimeout(r, CLEANUP_SETTLE_DELAY_MS); if (t.unref) t.unref(); });
       }
       await client.resetFailed({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
@@ -838,6 +845,8 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       headSkipped: false,
       encoding: nonUtf8 ? 'non-utf8' : (bufs.length ? 'utf8' : 'none'),
       records: deliveredRecords,
+      ...(res.partialReason === PARTIAL_REASON.LIMIT && Number.isInteger(res.remainingLines) ? { remainingLines: res.remainingLines } : {}),
+      ...(res.partialReason === PARTIAL_REASON.LIMIT && Number.isInteger(res.remainingBytes) ? { remainingBytes: res.remainingBytes } : {}),
       invocationPending: false,
     };
   }
@@ -969,6 +978,23 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
    * **不据此降级**（保持既有行为，只把可确证的坏情况拦下）。
    * @returns {Promise<boolean|null>}
    */
+  const warnedMissingProps = new Set();
+  function warnMissingControlGroup(row, snap) {
+    const missing = snap && Array.isArray(snap.missing) ? snap.missing : null;
+    if (!missing || missing.length === 0) return; // 无 missing 记录 = 属性本就为空，非故障
+    const hit = missing.filter((m) => typeof m === 'string' && m.endsWith('.ControlGroup'));
+    if (hit.length === 0) return;
+    const key = `${row.unit}|ControlGroup`;
+    if (warnedMissingProps.has(key)) return;
+    warnedMissingProps.add(key);
+    try {
+      process.stderr.write(
+        `[vcp-inspect] ${row.unit}: ControlGroup 读取失败（${hit.join(', ')}）；`
+        + 'B-5 cgroup 回收护栏与 cpuMs 心跳将降级不可用。\n'
+      );
+    } catch { /* ignore */ }
+  }
+
   async function cgroupStillPopulated(row) {
     let snap = null;
     try {
@@ -976,8 +1002,25 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     } catch {
       return null;
     }
-    if (!snap || typeof snap.controlGroup !== 'string' || snap.controlGroup.length === 0) return null;
+    if (!snap || typeof snap.controlGroup !== 'string' || snap.controlGroup.length === 0) {
+      warnMissingControlGroup(row, snap);
+      return null;
+    }
     return cgroupPopulated(snap.controlGroup, { root: cgroupRoot });
+  }
+
+  async function cgroupCpuMs(row) {
+    let snap = null;
+    try {
+      snap = await client.inspect({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
+    } catch {
+      return null;
+    }
+    if (!snap || typeof snap.controlGroup !== 'string' || snap.controlGroup.length === 0) {
+      warnMissingControlGroup(row, snap);
+      return null;
+    }
+    return cgroupCpuUsageMs(snap.controlGroup, { root: cgroupRoot });
   }
 
   async function finalizeResult({ row, requestCursor, tailLines = null, partialReason, extraData = {}, hint = '', budget = null }) {
@@ -1047,10 +1090,17 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       // 未终结 / 终结但窗口未读完（limit=窗口维度）/ 日志通道故障（不以空输出冒充读尽）
       const reason = readFailed ? PARTIAL_REASON.UNKNOWN : (terminal ? PARTIAL_REASON.LIMIT : (partialReason || PARTIAL_REASON.UNKNOWN));
       let nextTimeoutS = defaultAwaitTimeoutS;
+      let heartbeatExtra = null;
       if (!terminal && !readFailed && reason === PARTIAL_REASON.TIMEOUT && win.records === 0) {
         const streak = (emptyTimeoutStreak.get(row.handle) || 0) + 1;
         emptyTimeoutStreak.set(row.handle, streak);
         nextTimeoutS = Math.min(maxAwaitTimeoutS, defaultAwaitTimeoutS * Math.min(streak + 1, 3));
+        const elapsedSec = Number.isFinite(row.created_at) ? Math.max(0, Math.floor((now() - row.created_at) / 1000)) : null;
+        const cpuMs = await cgroupCpuMs(row);
+        heartbeatExtra = {
+          ...(Number.isInteger(elapsedSec) ? { elapsedSec } : {}),
+          ...(Number.isInteger(cpuMs) ? { cpuMs } : {}),
+        };
       } else if (!terminal && win.records > 0) {
         emptyTimeoutStreak.delete(row.handle);
       }
@@ -1097,6 +1147,9 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         extra: {
           // DRC：encoding 属内部读取元数据，不进模型面（只留 records 作为“本次交付几条”的定位）。
           records: win.records,
+          ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && Number.isInteger(win.remainingLines) ? { remainingLines: win.remainingLines } : {}),
+          ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && Number.isInteger(win.remainingBytes) ? { remainingBytes: win.remainingBytes } : {}),
+          ...(heartbeatExtra || {}),
           ...exitFactsFor(row),
           ...extraData,
         },
@@ -1428,8 +1481,13 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   }
 
   /** R07：请求键冲突/过期 → 公开 CONFLICT（不新增公开错误码）。 */
-  function buildConflictRequestResult(requestId, internalCode) {
+  function buildConflictRequestResult(requestId, internalCode, existing = null) {
     const expired = internalCode === 'REQUEST_EXPIRED';
+    const existingHandle = !expired && existing && typeof existing.handle === 'string' && existing.handle ? existing.handle : null;
+    const existingState = !expired && existing && typeof existing.state === 'string' && existing.state ? existing.state : null;
+    const summarySuffix = existingHandle
+      ? ` (existingHandle=${existingHandle}${existingState ? `, existingState=${existingState}` : ''})`
+      : '';
     return {
       protocolVersion: 1,
       status: 'error',
@@ -1437,6 +1495,8 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       data: {
         requestId,
         ...(expired ? { requestExpired: true } : {}),
+        ...(existingHandle ? { existingHandle } : {}),
+        ...(existingState ? { existingState } : {}),
         nextAction: buildNextAction({ kind: 'needs_operator', resubmitAllowed: false, hint: expired
           ? '请求键已过期（任务墓碑仍在）：本次拒绝；停止自动动作，交人工核对。'
           : '同一请求键已映射到不同参数指纹：本次拒绝；停止自动动作，交人工核对。' }),
@@ -1445,7 +1505,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         code: 'CONFLICT',
         message: expired
           ? `ShellRun: requestId ${requestId} is expired (request tombstone retained); refusing to create a new task for the same key.`
-          : `ShellRun: requestId ${requestId} already maps to a different command/fingerprint; refusing to submit again.`,
+          : `ShellRun: requestId ${requestId} already maps to a different command/fingerprint${summarySuffix}; refusing to submit again.`,
         retryable: false,
       },
       meta: { complete: true },
@@ -1559,7 +1619,19 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       } catch (e) {
         // 内部码 REQUEST_CONFLICT / REQUEST_EXPIRED → 公开 CONFLICT（不新增公开码）
         if (e && (e.code === 'REQUEST_CONFLICT' || e.code === 'REQUEST_EXPIRED')) {
-          return buildConflictRequestResult(requestId, e.code);
+          let existing = null;
+          if (e.code === 'REQUEST_CONFLICT' && typeof store.lookupRequest === 'function') {
+            try {
+              const found = await store.lookupRequest(requestId);
+              if (found && found.kind === 'found') {
+                existing = {
+                  handle: found.handle || (found.task && found.task.handle) || null,
+                  state: (found.task && found.task.state) || null,
+                };
+              }
+            } catch { /* best-effort */ }
+          }
+          return buildConflictRequestResult(requestId, e.code, existing);
         }
         // createIntent 回包丢失/超时：事务可能已提交 → 不能伪造 handle，也不能认定未创建。
         // R07：仍携带原 requestId，nextAction 用 ShellAwait/requestId，resubmitAllowed=false。
@@ -2090,6 +2162,8 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     }),
     // D 批 §3.2 补测：D-Bus 真实总线请求数（发送边界计数；与「方法调用数」区分）。
     getDbusCallStats: () => getDbusCallStats(),
+    // A① 审计内省：ControlGroup 等关键属性读失败去重告警记录（仅诊断，不进协议结果）。
+    getMissingPropDiagnostics: () => ({ warned: Array.from(warnedMissingProps) }),
   };
 }
 

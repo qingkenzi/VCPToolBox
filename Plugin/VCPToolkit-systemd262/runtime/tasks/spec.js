@@ -199,6 +199,29 @@ function buildTransientSpec(input, policy = {}, paths = {}) {
   // B-4（2026-10-10）：归入总配额 slice（vcp.slice）。slice 不存在时 systemd 会拒绝启动，
   // 属 fail-closed：宁可不启动，也不以“无总闸”形式落地。
   properties.set('Slice', P('s', slice));
+  // 262 实战优化（2026-12-05）：默认注入 NO_COLOR=1 / TERM=dumb 抑制 ANSI 彩色转义占预算，
+  // 并支持通过 policy.extraPath（config.env 的 taskController.extraPath）按需追加 PATH。
+  const envVars = ['NO_COLOR=1', 'TERM=dumb'];
+  if (typeof policy.extraPath === 'string' && policy.extraPath.trim().length > 0) {
+    const rawExtra = policy.extraPath.trim();
+    if (/[\0\r\n]/.test(rawExtra)) {
+      throw new TypeError('spec: policy.extraPath must not contain control characters.');
+    }
+    const extraParts = rawExtra.split(':').map((s) => s.trim()).filter(Boolean);
+    for (const p of extraParts) {
+      if (!p.startsWith('/')) {
+        throw new TypeError(`spec: policy.extraPath entry must be an absolute path (got ${p})`);
+      }
+    }
+    if (extraParts.length > 0) {
+      const basePath = (typeof process.env.PATH === 'string' && process.env.PATH.length > 0)
+        ? process.env.PATH
+        : '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+      const merged = [...new Set([...extraParts, ...basePath.split(':').filter(Boolean)])];
+      envVars.push(`PATH=${merged.join(':')}`);
+    }
+  }
+  properties.set('Environment', P('as', envVars));
 
   return {
     name: unit,

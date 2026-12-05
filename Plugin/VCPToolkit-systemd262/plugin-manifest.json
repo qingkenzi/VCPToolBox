@@ -33,6 +33,7 @@
     "taskController.memoryMaxBytes": "string",
     "taskController.cpuPercent": "string",
     "taskController.slice": "string",
+    "taskController.extraPath": "string",
     "taskController.retentionDays": "string",
     "taskController.requestRetentionDays": "string",
     "taskController.expirySweepIntervalMs": "string",

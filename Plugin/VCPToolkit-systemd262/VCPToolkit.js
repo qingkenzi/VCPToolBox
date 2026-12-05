@@ -301,10 +301,10 @@ function createConfiguredTaskController(config) {
   };
   // B-4（2026-10-10）：资源闸门可由 config.env 调整（无需改码）；数字型字符串转 number，
   // 非法值**留给 spec.js 按各自规则拒收**（此处不做宽忍转换）。
-  for (const k of ['memoryMaxBytes', 'memorySwapMaxBytes', 'cpuPercent', 'tasksMax', 'stopGraceMs', 'runtimeLimitMs', 'slice', 'retentionDays', 'requestRetentionDays', 'expirySweepIntervalMs']) {
+  for (const k of ['memoryMaxBytes', 'memorySwapMaxBytes', 'cpuPercent', 'tasksMax', 'stopGraceMs', 'runtimeLimitMs', 'slice', 'extraPath', 'retentionDays', 'requestRetentionDays', 'expirySweepIntervalMs']) {
     const v = tc[k];
     if (v === undefined || v === null || v === '') continue;
-    if (k === 'slice') { policy.slice = v; continue; }
+    if (k === 'slice' || k === 'extraPath') { policy[k] = v; continue; }
     const n = Number(v);
     policy[k] = Number.isFinite(n) ? n : v; // 非数字原样传入，由下游或 spec.js 校验/拒绝
   }
