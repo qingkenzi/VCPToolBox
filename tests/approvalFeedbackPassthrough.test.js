@@ -391,7 +391,13 @@ test('真实工具审核链：普通、富内容、裸数组、短路、异常�
         const run = vm.runInNewContext(
             `(async function processToolCall(toolName, toolArgs, requestIp = null, sourceNode = null, executionOptions = {}) {${PROCESS_TOOL_BODY}})`,
             {
-                console, setTimeout, clearTimeout,
+                console, process, setTimeout, clearTimeout,
+                referencesVault: () => false,
+                trust: {
+                    shellInputReferencesVaultDirectory: () => false,
+                    containsVaultMarker: () => false
+                },
+                jevToolReview: { review: async () => null },
                 resolveArgsFileUrls: async () => {},
                 buildToolChangePreview: () => null,
                 getFormattedLocalTimestamp: () => 'test-time',
