@@ -52,11 +52,15 @@ const {
 const { buildTransientSpec, toBusProperties } = require('./spec.js');
 const { reduceTask } = require('./reducer.js');
 const { parseReceiptBytes, identityOf, toEvidence } = require('./receipt.js');
-const { encodeCursor, decodeCursor } = require('./cursor.js');
+const { decodeCursor } = require('./cursor.js');
 const { validateRequestId, requestFingerprint } = require('./request.js');
 const { createCallBudget } = require('../deadline.js');
 const { getDbusCallStats, setDbusCounterEnabled } = require('./systemd-dbus.js');
 const { createWatchLoop } = require('./watch-loop.js');
+const { errWith, absPath, positive, validateRunArgs, validateHandleArg, validateKillArg } = require('./controller/validators.js');
+const { createMaintenance } = require('./controller/maintenance.js');
+const { createOutputWindow } = require('./controller/output-window.js');
+const { createResultBuilder } = require('./controller/result-builder.js');
 
 /**
  * @typedef {object} ControllerPolicy
@@ -77,19 +81,6 @@ const { createWatchLoop } = require('./watch-loop.js');
  * @property {number} [readMaxRecords]  单窗口记录上限（默认 200，helper 上限 1024）
  * @property {string} [cursorSecret]    cursor HMAC secret（与 reader 一致，用于锚点铸造）
  */
-
-function errWith(code, message) {
-  const e = new Error(message);
-  e.code = code;
-  return e;
-}
-
-function absPath(p, name) {
-  if (typeof p !== 'string' || !p.startsWith('/') || p.includes('\0')) {
-    throw new TypeError(`createTaskController: policy.${name} must be an absolute path`);
-  }
-  return p;
-}
 
 // 纯逻辑层（错误映射 / 结果构造 / 快照归因）已按职责拆至 runtime/tasks/results.js（stage5）。
 // 本文件仅保留编排（run/awaitTask/kill/initialize/shutdown）与依赖注入；对外导出签名不变。
@@ -159,7 +150,6 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   const stopWaitMs = positive(policy.stopWaitMs, (policy.stopGraceMs || LIMITS.DEFAULT_STOP_GRACE_MS) + 5000);
   const defaultAwaitTimeoutS = positive(policy.defaultAwaitTimeoutS, DEFAULTS.defaultAwaitTimeoutS);
   const maxAwaitTimeoutS = Math.min(90, Math.max(defaultAwaitTimeoutS, Math.floor((hostTimeoutMs - reserveMs) / 1000) - 20));
-  const emptyTimeoutStreak = new Map();
   const readLimits = {
     maxRecords: Math.min(1024, positive(policy.readMaxRecords, DEFAULTS.readMaxRecords)),
     maxBytes: positive(policy.readMaxBytes, DEFAULTS.readMaxBytes),
@@ -257,194 +247,18 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     },
   });
 
-  // ── D-① 机制 A：failed unit 常态清理（生命周期驱动，非调用驱动）──
-  // 推进主体是 controller 生命周期：run 返回 background / 前台超时 / 等待取消之后，
-  // 即使模型不再发起任何工具调用，也继续推进「终态确认 → 收据导入 → settle → reset」。
-  // 约束：仅本实例 LIFECYCLE_OWNED 的 handle；同 handle 至多一条在途（去重）；
-  // 总预算有界；Timer 一律 unref()；beginShutdown() 后可取消；shutdown() 前排空或登记。
-  const CLEANUP_MAX_ATTEMPTS = 3;          // 每 handle 至多重试次数（含 settle 有界等待）
-  const CLEANUP_SETTLE_DELAY_MS = 150;     // settle 观察窗：等 ExecStopPost 落 unit 失败态
-  const CLEANUP_TICK_MS = 250;             // 队列推进节拍
-  const cleanupQueue = new Map();          // handle -> { attempts, row, timer }
-  let cleanupTimer = null;
-  let cleanupCancelled = false;
-  const cleanupStats = { attempted: 0, reset: 0, failed: 0, skipped: 0 };
-
-  // ── W2（Nova 改进 2026-10-09）：任务记录到期清扫（协议 §7「保留到清理期限」+ §13「资源到期清理」）──
-  // 本清扫为生命周期驱动：initialize 后启动（unref 计时器），beginShutdown 停止；
-  // 分页删除“已确认终态且过期”的任务行；失败不上浮（诊断走 stderr）。
-  const EXPIRY_SWEEP_INTERVAL_MS = Number.isInteger(policy.expirySweepIntervalMs) && policy.expirySweepIntervalMs > 0
-    ? policy.expirySweepIntervalMs
-    : 60 * 60 * 1000;
-  const EXPIRY_SWEEP_PAGE = 200;
-  const EXPIRY_SWEEP_MAX_PAGES = 8;
-  let expiryTimer = null;
-
-  function scheduleExpirySweep() {
-    if (expiryTimer || closing) return;
-    expiryTimer = setTimeout(() => { expiryTimer = null; void runExpirySweep(); }, EXPIRY_SWEEP_INTERVAL_MS);
-    if (typeof expiryTimer.unref === 'function') expiryTimer.unref();
-  }
-
-  async function runExpirySweep() {
-    if (closing) return;
-    try {
-      for (let i = 0; i < EXPIRY_SWEEP_MAX_PAGES; i += 1) {
-        const res = await store.expireConfirmed({ now: Date.now(), after: -1, afterHandle: '', limit: EXPIRY_SWEEP_PAGE });
-        const removed = res && Number.isInteger(res.removed) ? res.removed : 0;
-        // W2：物理清理对应 receipt 文件（DB 行已删；文件为已确认终态的取证副本，安全删除）。
-        // best-effort：不存在/权限问题不上浮（孤儿文件不影响正确性，幂等）。
-        if (res && Array.isArray(res.handles)) {
-          for (const h of res.handles) {
-            try { fs.unlinkSync(receiptPath(h)); } catch { /* 已删/不存在：忽略 */ }
-          }
-        }
-        if (removed < EXPIRY_SWEEP_PAGE) break;
-      }
-    } catch (e) {
-      try { process.stderr.write(`[vcp-expiry] sweep failed: ${e && e.code ? e.code : ''} ${e && e.message ? e.message : e}\n`); } catch { /* ignore */ }
-    } finally {
-      scheduleExpirySweep();
-    }
-  }
-
-  /**
-   * DR-02：有界记忆集合（FIFO 淘汰）。
-   * 用于“已收尾/已停止观察”这类只需短期幂等的去重事实：
-   * 既避免同一 handle 被重复清理/重复 stopWatching，也不随历史任务数无界增长。
-   */
-  function makeBoundedSet(cap) {
-    const set = new Set();
-    return {
-      has: (v) => set.has(v),
-      add(v) {
-        if (set.has(v)) return;
-        set.add(v);
-        if (set.size > cap) { const oldest = set.values().next().value; set.delete(oldest); }
-      },
-      delete: (v) => set.delete(v),
-      clear: () => set.clear(),
-      get size() { return set.size; },
-    };
-  }
-  const DEDUP_CAP = 4096;
-  // DR-02：记录已经完成收尾的 handle，避免重复终态观察反复入队清理（有界）。
-  const cleanupSettled = makeBoundedSet(DEDUP_CAP);
-  // DR-02：是否已对某 handle 做过“终态后停止观察”，避免重复 stopWatching（有界）。
-  const watchFinalized = makeBoundedSet(DEDUP_CAP);
-
-  /** 仅清理本 controller 生命周期内创建、且终态已确认的 unit（§1.2 限定）。 */
-  /**
-   * §4.4「幂等 = 成功」的判定：ResetFailedUnit 的目标 unit 已被 systemd GC /
-   * 从未加载时，D-Bus 回 org.freedesktop.systemd1.NoSuchUnit，dbus-next 侧表现
-   * 为 Error 携带 NoSuchUnit / 'not loaded'。清理目标本就不存在 ⇒ 无需动作，
-   * 应归入 reset 成功，而非 failed（历史实现把这条每天刷 150+ 次 stderr）。
-   */
-  function isIdempotentResetMiss(e) {
-    if (!e) return false;
-    const msg = String(e.message || '');
-    const code = String(e.code || '');
-    return code === 'NoSuchUnit'
-      || /NoSuchUnit/.test(msg)
-      || /not loaded/i.test(msg)
-      || /No such unit/i.test(msg);
-  }
-  function cleanupEligible(row) {
-    if (!row || typeof row.handle !== 'string') return false;
-    // 只对本 plugin 前缀 unit 生效（§1.4 不误伤）
-    if (typeof row.unit !== 'string' || !row.unit.startsWith(unitPrefix)) return false;
-    if (!isTerminalFinal(row.state)) return false;
-    // §4.4：清理 = 幂等的 reset-failed（unit 已 GC/inactive/非 failed 时 systemd 侧亦视为成功），
-    // 不删任务行、不删文件。能到达终态的路径均已做过身份匹配（receipt 或 同身份 snapshot），
-    // 故此处**不**要求 receipt_digest——直接要求它会把 snapshot 终态路径的清理永久堵死。
-    return true;
-  }
-
-  function scheduleCleanupTick() {
-    if (cleanupTimer || cleanupCancelled) return;
-    cleanupTimer = setTimeout(() => { cleanupTimer = null; void runCleanupQueue(); }, CLEANUP_TICK_MS);
-    if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
-  }
-
-  /**
-   * 入队一个待清理 handle（终态确认后调用）。去重：同 handle 已有在途则不重复入队。
-   * DR-02：已完成收尾的 handle 不再重复入队（否则终态任务会持续重复 reset）。
-   * 失败不上浮：本函数不抛、不写协议结果、不改任务返回。
-   */
-  function enqueueCleanup(row) {
-    if (cleanupCancelled || !cleanupEligible(row)) return;
-    if (cleanupSettled.has(row.handle)) return; // 已完成收尾，不再重复
-    if (cleanupQueue.has(row.handle)) return;   // 同 handle 至多一条在途（去重）
-    cleanupQueue.set(row.handle, { attempts: 0, row });
-    scheduleCleanupTick();
-  }
-
-  /**
-   * DR-02：任务进入可信终态后的有界收尾：停止观察 + 入队一次性清理。
-   * 幂等（每 handle 只执行一次收尾动作），不改变任务结果与协议返回。
-   */
-  function finalizeTerminal(row) {
-    if (!row || typeof row.handle !== 'string') return;
-    if (!isTerminalFinal(row.state)) return;
-    if (!watchFinalized.has(row.handle)) {
-      watchFinalized.add(row.handle);
-      // 终态任务不再需要活跃观察（继续注册会持续消耗查询/订阅/清理资源）。
-      try { if (watchLoop && typeof watchLoop.stopWatching === 'function') watchLoop.stopWatching(row.handle); } catch { /* 诊断不阻断 */ }
-    }
-    enqueueCleanup(row);
-  }
-
-  /** 推进队首一条；失败有界重试，超限即放弃并计数（不静默、不上浮）。 */
-  async function runCleanupQueue() {
-    if (cleanupCancelled || cleanupQueue.size === 0) return;
-    setPhase('cleanup');              // D 批 §3.2：清理链阶段计费
-    const [handle, entry] = cleanupQueue.entries().next().value;
-    cleanupQueue.delete(handle);   // 取出即出队，避免长占
-    const row = entry.row;
-    entry.attempts += 1;
-    // DR-02：已收尾则直接结束（防同一 handle 被重复排入）。
-    if (cleanupSettled.has(handle)) {
-      if (cleanupQueue.size > 0) scheduleCleanupTick();
-      return;
-    }
-    try {
-      cleanupStats.attempted += 1;
-      // settle：确认 unit 已落 failed/inactive（ExecStopPost 结束后 failed 态才置位）
-      let settled = false;
-      for (let i = 0; i < 2 && !settled; i += 1) {
-        try {
-          const snap = await client.inspect({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
-          if (snap && (snap.activeState === 'failed' || snap.activeState === 'inactive')) settled = true;
-        } catch (inspectErr) {
-          // A①：传输层瞬态故障不得误判为「unit 已消失」，交由外层走有界重试。
-          if (isTransientInspectError(inspectErr)) throw inspectErr;
-          /* unit 已 GC / 非瞬态不可读：视为已无需清理（幂等），不再重试 */
-          settled = true;
-        }
-        if (!settled) await new Promise((r) => { const t = setTimeout(r, CLEANUP_SETTLE_DELAY_MS); if (t.unref) t.unref(); });
-      }
-      await client.resetFailed({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
-      cleanupStats.reset += 1;
-      cleanupSettled.add(handle); // DR-02：确认收尾完成，不再重复
-    } catch (e) {
-      // 幂等容错：unit 已 GC / 已 inactive / 非 failed → 不报错、不重试风暴
-      if (isIdempotentResetMiss(e)) {
-        // §4.4 兑现：目标 unit 已不存在 = 无需清理 = 成功。
-        cleanupStats.reset += 1;
-        cleanupSettled.add(handle);
-      } else if (entry.attempts < CLEANUP_MAX_ATTEMPTS) {
-        cleanupQueue.set(handle, entry);   // 有界重试（次数上限内）
-      } else {
-        cleanupSettled.add(handle);        // DR-02：重试耗尽即终止，不再持续重复清理
-        cleanupStats.failed += 1;
-        // 诊断唯一出口：宿主机 stderr（不进协议结果、不进模型可见输出）
-        try {
-          process.stderr.write(`[vcp-cleanup] reset-failed failed for ${row.unit}: ${e && e.code ? e.code : ''} ${e && e.message ? e.message : e}\n`);
-        } catch { /* 诊断失败不得反向影响 */ }
-      }
-    }
-    if (cleanupQueue.size > 0) scheduleCleanupTick();
-  }
+  // ── 后台维护子模块（D-① failed unit 清理链 + W2 到期清扫发条）──
+  const maintenance = createMaintenance({
+    store,
+    client,
+    watchLoop,
+    unitPrefix,
+    policy,
+    receiptPath,
+    setPhase,
+    isClosing: () => closing,
+  });
+  const { finalizeTerminal } = maintenance;
 
   // ── 等待基础设施（§0.4-4：D-Bus 事件 + 有等待者时共享有界查询；tick 不产生返回边界）──
   const wakeSet = new Set();
@@ -516,10 +330,6 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       }
     }
     throw errWith('REVISION_CONFLICT', `revision conflict persisted for ${handle}`);
-  }
-
-  function positive(v, dflt) {
-    return Number.isSafeInteger(v) && v > 0 ? v : dflt;
   }
 
   function receiptPath(handle) {
@@ -699,208 +509,11 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   }
 
   // ───────────────────── 日志窗口与锚点（§2.4） ─────────────────────
-
-  function identityForRow(row) {
-    return {
-      installId: row.install_id,
-      bootId: row.boot_id,
-      unit: row.unit,
-      systemdInvocationId: row.systemd_invocation_id || null,
-      handle: row.handle,
-    };
-  }
-
-  /**
-   * 读取输出窗口。返回 { output, cursor, limited, encoding, error? }。
-   * 错误码（LOG_UNAVAILABLE/CURSOR_EXPIRED/INVALID_CURSOR…）以 error 形式抛给调用方按 §2.7 映射。
-   */
-  async function readOutputWindow(row, requestCursor, tailLines = null) {
-    const identity = identityForRow(row);
-    if (!identity.systemdInvocationId) {
-      // invocation 未观测到：不能按 unit 猜日志 → 空窗口；零进展锚点仍按 §2.4 重铸 n+1
-      return {
-        output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
-        limited: false, complete: false, headSkipped: false, encoding: 'none', records: 0, invocationPending: true,
-      };
-    }
-    const checkRes = (res) => {
-      switch (res.code) {
-        case 'OK':
-        case 'OK_LIMIT':
-        case 'OK_END':
-          return;
-        case 'EXTERNAL_CANCEL':
-          throw errWith('ABORTED', 'read cancelled');
-        default:
-          throw errWith(
-            res.code === 'MISSING_INVOCATION' || res.code === 'INCONSISTENT_END' ? 'LOG_UNAVAILABLE' : res.code,
-            `journal read: ${res.code}${res.reason ? ` (${res.reason})` : ''}`,
-          );
-      }
-    };
-    if (Number.isSafeInteger(tailLines) && tailLines > 0) {
-      const scanLimits = {
-        maxRecords: 1024,
-        maxBytes: LIMITS.DEFAULT_JOURNAL_READ_MAX_BYTES,
-        maxMessageBytes: readLimits.maxMessageBytes,
-      };
-      const MAX_TAIL_SCAN_PAGES = 32;
-      const tailBuf = [];
-      let headSkipped = false;
-      let cur = null;
-      let lastRes = null;
-      for (let page = 0; page < MAX_TAIL_SCAN_PAGES; page += 1) {
-        const res = await reader.readWindow(identity, cur, scanLimits);
-        checkRes(res);
-        lastRes = res;
-        for (const rec of (res.records || [])) {
-          const b = rec.message instanceof Buffer ? rec.message : Buffer.from(String(rec.message ?? ''), 'utf8');
-          if (b.length === 0) continue;
-          tailBuf.push({ ...rec, message: b });
-          if (tailBuf.length > tailLines) {
-            tailBuf.shift();
-            headSkipped = true;
-          }
-        }
-        if (res.complete === true || !res.nextCursor) break;
-        cur = res.nextCursor;
-      }
-      // 受单页字节上限约束，从尾部保留最新记录
-      let keptBytes = 0;
-      let startIdx = tailBuf.length;
-      for (let i = tailBuf.length - 1; i >= 0; i -= 1) {
-        const need = tailBuf[i].message.length + 1;
-        if (startIdx < tailBuf.length && keptBytes + need > readLimits.maxBytes) {
-          headSkipped = true;
-          break;
-        }
-        keptBytes += need;
-        startIdx = i;
-      }
-      const kept = tailBuf.slice(startIdx);
-      const eofTerminal = lastRes && lastRes.complete === true && isTerminalFinal(row.state);
-      const bufs = [];
-      let nonUtf8 = false;
-      for (let ri = 0; ri < kept.length; ri += 1) {
-        const rec = kept[ri];
-        let b = rec.message;
-        if (kept.length === 1 && b.length > readLimits.maxBytes) {
-          let cutOff = b.length - readLimits.maxBytes;
-          while (cutOff < b.length && (b[cutOff] & 0xc0) === 0x80) cutOff += 1;
-          b = b.subarray(cutOff);
-          headSkipped = true;
-        }
-        if (rec.encoding === 'non-utf8') nonUtf8 = true;
-        bufs.push(b);
-        const isLast = ri === kept.length - 1;
-        if (!rec.cut && !(isLast && eofTerminal)) bufs.push(Buffer.from('\n'));
-      }
-      const output = Buffer.concat(bufs).toString('utf8');
-      const anchorRes = lastRes || { records: [], nextCursor: null, complete: true };
-      const anchor = computeAnchor(row, null, anchorRes);
-      const eofReached = Boolean(lastRes && lastRes.complete === true);
-      return {
-        output,
-        cursor: anchor,
-        limited: !eofReached || headSkipped,
-        complete: eofReached && !headSkipped,
-        eofReached,
-        headSkipped,
-        encoding: nonUtf8 ? 'non-utf8' : (bufs.length ? 'utf8' : 'none'),
-        records: kept.length,
-        invocationPending: false,
-      };
-    }
-    const res = await reader.readWindow(identity, requestCursor ?? null, readLimits);
-    checkRes(res);
-    const recs = res.records || [];
-    // 窗口已读尽（endOfLog）且任务已终态：末记录不再回补 '\n'——
-    // 无法从冻结 helper（无 line_break 字段）区分 echo/printf，取“不给终态输出追加字节”，
-    // 其余情况（活跃任务 EOF / limit 截断）必须回补，否则跨窗口/跨记录会撞行。
-    const eofTerminal = res.complete === true && isTerminalFinal(row.state);
-    const bufs = [];
-    let nonUtf8 = false;
-    let deliveredRecords = 0;
-    for (let ri = 0; ri < recs.length; ri += 1) {
-      const rec = recs[ri];
-      const b = rec.message instanceof Buffer ? rec.message : Buffer.from(String(rec.message ?? ''), 'utf8');
-      if (rec.encoding === 'non-utf8') nonUtf8 = true;
-      if (b.length === 0) continue;
-      deliveredRecords += 1;
-      bufs.push(b);
-      // journald 对 stdout 记录已剥离尾换行（_LINE_BREAK=eof），原始 MESSAGE 不含分隔符；
-      // 在记录边界回补 '\n'（同 journalctl -o cat 呈现）。cut 记录（跨窗口分片）不补，
-      // 否则会在一条记录中间插入换行。
-      const isLast = ri === recs.length - 1;
-      if (!rec.cut && !(isLast && eofTerminal)) bufs.push(Buffer.from('\n'));
-    }
-    const output = Buffer.concat(bufs).toString('utf8');
-    const anchor = computeAnchor(row, requestCursor, res);
-    return {
-      output,
-      cursor: anchor,
-      limited: res.partialReason === PARTIAL_REASON.LIMIT,
-      complete: res.complete === true, // 窗口读尽（endOfLog 且无预算截断）；不等同任务终结
-      headSkipped: false,
-      encoding: nonUtf8 ? 'non-utf8' : (bufs.length ? 'utf8' : 'none'),
-      records: deliveredRecords,
-      ...(res.partialReason === PARTIAL_REASON.LIMIT && Number.isInteger(res.remainingLines) ? { remainingLines: res.remainingLines } : {}),
-      ...(res.partialReason === PARTIAL_REASON.LIMIT && Number.isInteger(res.remainingBytes) ? { remainingBytes: res.remainingBytes } : {}),
-      invocationPending: false,
-    };
-  }
-
-  /**
-   * 锚点计算（§2.4 不变式 2/3）：
-   *  - reader 给出 nextCursor → 用它（已交付前缀的推进）；
-   *  - 活跃任务 EOF（nextCursor=null）→ 铸造稳定锚点（末记录 + 完整长度 / 同 jc + n+1），
-   *    禁止返回 null 诱导从头部重读；
-   *  - 活跃任务零记录 → 复用请求 cursor（不递增 nonce，避免制造假进展）；
-   *  - 已终结**且可靠读尽**（且无请求 cursor）→ null。
-   *  - DR-05：已终结但读取失败/取消/预算截断（未可靠读尽）时，不得因“任务终态”就清空位置：
-   *    保留原请求 cursor，否则照抄续接会退回头部、重复已交付正文。
-   */
-  function computeAnchor(row, requestCursor, res) {
-    const active = !isTerminalFinal(row.state);
-    if (res.nextCursor != null) return res.nextCursor;
-    // DR-05：只有确实读过一次窗口且读到 EOF，才能认为“终结且读尽”。
-    // reliableEof 缺失时按“非可靠”处理（保守：宁可保留位置也不倒退）。
-    // 正常成功路径传入的 res.complete===true 即为可靠读尽；错误/超时路径传入的占位对象不含 complete。
-    const reliableEof = res.reliableEof === true || res.complete === true;
-    if (!active) {
-      if (!reliableEof) {
-        // 读取失败/取消/截断：保留原位置（无则 null，不得伪造推进）。
-        if (requestCursor) return requestCursor;
-        return null;
-      }
-      if (requestCursor) return requestCursor; // 终结但调用者仍有位置：继续按位置读，不从头开始
-      return null; // 终结且可靠读尽：complete 窗口
-    }
-    const identity = identityForRow(row);
-    const records = res.records || [];
-    if (records.length > 0) {
-      const last = records[records.length - 1];
-      let req = null;
-      if (requestCursor) {
-        try { req = decodeCursor(requestCursor, { cursorSecret: policy.cursorSecret }); } catch { req = null; }
-      }
-      const baseOff = (req && req.jc === last.journalCursor) ? req.off : 0;
-      const msgLen = (last.message instanceof Buffer ? last.message : Buffer.from(String(last.message ?? ''), 'utf8')).length;
-      return encodeCursor({
-        h: identity.handle,
-        b: identity.bootId,
-        i: identity.systemdInvocationId,
-        jc: last.journalCursor,
-        off: baseOff + msgLen,
-        n: (req ? req.n : 0) + 1,
-      }, { cursorSecret: policy.cursorSecret });
-    }
-    if (requestCursor) {
-      // R06：零进展时保留原请求 cursor（不递增 nonce 制造假推进）。
-      return requestCursor;
-    }
-    return null; // 无位置可锚定（尚无任何记录）
-  }
+  const { readOutputWindow, computeAnchor } = createOutputWindow({
+    reader,
+    readLimits,
+    cursorSecret: policy.cursorSecret,
+  });
 
   // ───────────────────── 有界等待（唯一返回边界） ─────────────────────
 
@@ -948,339 +561,23 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   }
 
   // ───────────────────── 业务结果组装 ─────────────────────
-
-  function awaitArgs(handle, cursor, timeoutS = defaultAwaitTimeoutS) {
-    const args = { handle, timeout: timeoutS };
-    if (cursor) args.cursor = cursor;
-    return args;
-  }
-
-  /** commitState（§2.3 data.commitState）：未知提交 / 未提交 / 已接受。 */
-  function commitStateOf(row) {
-    if (row.start_outcome === START_OUTCOME.UNCERTAIN) return 'unknown';
-    if (row.start_outcome === START_OUTCOME.NOT_SENT || !row.start_outcome) return null;
-    return 'submitted';
-  }
-
-  /**
-   * 组装最终结果（终结或未终结）。
-   * @param {object} p
-   * @param {object} p.row            最新行
-   * @param {string|null} p.requestCursor
-   * @param {string} p.partialReason  未终结时的 meta.partialReason（timeout/running/unknown/limit…）
-   * @param {object} [p.extraData]
-   * @param {string} [p.hint]
-   */
-  /**
-   * B-5（2026-10-10）：取该任务 unit 的 cgroup 是否仍有 populate 进程。
-   * 证据不可得（inspect 抛错 / 无 ControlGroup 属性 / 读取未知错误）→ null，
-   * **不据此降级**（保持既有行为，只把可确证的坏情况拦下）。
-   * @returns {Promise<boolean|null>}
-   */
-  const warnedMissingProps = new Set();
-  function warnMissingControlGroup(row, snap) {
-    const missing = snap && Array.isArray(snap.missing) ? snap.missing : null;
-    if (!missing || missing.length === 0) return; // 无 missing 记录 = 属性本就为空，非故障
-    const hit = missing.filter((m) => typeof m === 'string' && m.endsWith('.ControlGroup'));
-    if (hit.length === 0) return;
-    const key = `${row.unit}|ControlGroup`;
-    if (warnedMissingProps.has(key)) return;
-    warnedMissingProps.add(key);
-    try {
-      process.stderr.write(
-        `[vcp-inspect] ${row.unit}: ControlGroup 读取失败（${hit.join(', ')}）；`
-        + 'B-5 cgroup 回收护栏与 cpuMs 心跳将降级不可用。\n'
-      );
-    } catch { /* ignore */ }
-  }
-
-  async function cgroupStillPopulated(row) {
-    let snap = null;
-    try {
-      snap = await client.inspect({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
-    } catch {
-      return null;
-    }
-    if (!snap || typeof snap.controlGroup !== 'string' || snap.controlGroup.length === 0) {
-      warnMissingControlGroup(row, snap);
-      return null;
-    }
-    return cgroupPopulated(snap.controlGroup, { root: cgroupRoot });
-  }
-
-  async function cgroupCpuMs(row) {
-    let snap = null;
-    try {
-      snap = await client.inspect({ unit: row.unit, handle: row.handle, installId: row.install_id, bootId: row.boot_id });
-    } catch {
-      return null;
-    }
-    if (!snap || typeof snap.controlGroup !== 'string' || snap.controlGroup.length === 0) {
-      warnMissingControlGroup(row, snap);
-      return null;
-    }
-    return cgroupCpuUsageMs(snap.controlGroup, { root: cgroupRoot });
-  }
-
-  async function finalizeResult({ row, requestCursor, tailLines = null, partialReason, extraData = {}, hint = '', budget = null }) {
-    let win;
-    try {
-      // R08：最终日志读取受剩余预算约束（waitRead）；没有剩余预算就直接返回未读完的可恢复结果。
-      const doRead = () => readOutputWindow(row, requestCursor, tailLines);
-      if (budget && budget.remainingMs() <= 0) {
-        win = {
-          output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
-          limited: false, complete: false, encoding: 'unavailable', records: 0, invocationPending: true, readError: 'TIMEOUT',
-        };
-      } else if (budget) {
-        win = await budget.waitRead(doRead);
-      } else {
-        win = await doRead();
-      }
-    } catch (e) {
-      // 日志通道故障不抹任务状态：降级为空窗口 + 记录原因（错误码只在“必须读日志”时上抛）
-      if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
-      win = {
-        output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
-        limited: false,
-        encoding: 'unavailable', records: 0, invocationPending: true, readError: e.code || 'LOG_UNAVAILABLE',
-        cancelled: e.code === 'ABORTED',
-      };
-    }
-    // journald stdout 转发竞态兕底：任务已终结且零记录时，短暂等待后重读一次
-    // （内部重试，不增加模型往返；输出真正为空时仅多 200ms，不改返回边界）
-    if (
-      isTerminalFinal(row.state)
-      && win.records === 0
-      && !win.readError
-      && !win.invocationPending
-      && !requestCursor
-    ) {
-      await new Promise((r) => { setTimeout(r, 200); });
-      try {
-        win = await readOutputWindow(row, null, tailLines);
-      } catch (e) {
-        if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
-        win = {
-          output: '', cursor: null, limited: false, complete: false,
-          encoding: 'unavailable', records: 0, invocationPending: true,
-          readError: e.code || 'LOG_UNAVAILABLE',
-          cancelled: e.code === 'ABORTED',
-        };
-      }
-    }
-    const terminal = isTerminalFinal(row.state);
-    const outcome = terminalOutcome(row);
-    // 取消归因与输出完整性正交：两个结果出口共用同一确认事实，不能等日志读尽才降级。
-    const stopSent = (extraData && extraData.stopUnit)
-      || (confirmedStops.has(row.handle) ? 'confirmed' : 'unconfirmed');
-    // 日志通道故障 或 终结但身份从未采集 → 不以空输出冒充读尽
-    // §4.3：读取被取消（ABORTED）仍属“结果不完整”（readFailed=true）——否则会被误判为
-    // “读取完整”而产生空洞成功（succeeded + 空输出）。仅在 **归因文案** 上分流：
-    // 取消 ≠ 日志通道故障（前者立即重试、后者待恢复）。
-    const readFailed = !!win.readError || (win.invocationPending === true && terminal);
-    // 窗口是否读尽 = reader.complete（预算截断 或 helper 自身记录上限均会为 false）
-    const windowDone = win.complete !== false;
-
-    if (terminal) {
-      emptyTimeoutStreak.delete(row.handle);
-    }
-    if (!terminal || !windowDone || readFailed) {
-      // 未终结 / 终结但窗口未读完（limit=窗口维度）/ 日志通道故障（不以空输出冒充读尽）
-      const reason = readFailed ? PARTIAL_REASON.UNKNOWN : (terminal ? PARTIAL_REASON.LIMIT : (partialReason || PARTIAL_REASON.UNKNOWN));
-      let nextTimeoutS = defaultAwaitTimeoutS;
-      let heartbeatExtra = null;
-      if (!terminal && !readFailed && reason === PARTIAL_REASON.TIMEOUT && win.records === 0) {
-        const streak = (emptyTimeoutStreak.get(row.handle) || 0) + 1;
-        emptyTimeoutStreak.set(row.handle, streak);
-        nextTimeoutS = Math.min(maxAwaitTimeoutS, defaultAwaitTimeoutS * Math.min(streak + 1, 3));
-        const elapsedSec = Number.isFinite(row.created_at) ? Math.max(0, Math.floor((now() - row.created_at) / 1000)) : null;
-        const cpuMs = await cgroupCpuMs(row);
-        heartbeatExtra = {
-          ...(Number.isInteger(elapsedSec) ? { elapsedSec } : {}),
-          ...(Number.isInteger(cpuMs) ? { cpuMs } : {}),
-        };
-      } else if (!terminal && win.records > 0) {
-        emptyTimeoutStreak.delete(row.handle);
-      }
-      if (readFailed) {
-        hint = win.cancelled
-          ? '本次读取被取消（任务未受影响）：凭 nextAction.args 立即重试即可。'
-          : '日志通道不可用：任务状态仍有效；凭 nextAction.args 续读，通道恢复后可重试。';
-      }
-      const tailTerminalEof = terminal && !readFailed && Number.isSafeInteger(tailLines) && win.eofReached === true && win.headSkipped === true;
-      let nextAction = null;
-      if (tailTerminalEof) {
-        nextAction = buildNextAction({
-          kind: 'none',
-          resubmitAllowed: false,
-          hint: '已返回尾部输出（头部已跳过）。',
-        });
-      } else if ((terminal || requestCursor || (win.limited && !Number.isSafeInteger(tailLines))) && win.cursor) {
-        // reread = 有已保留未交付内容（limit 截断）/ 已终结但窗口未读完 / 调用者携 cursor 续读；
-        // 活跃任务当前窗口已读尽（endOfLog 且无 requestCursor）→ await 轮询（§2.3：等新日志）。
-        nextAction = buildNextAction({
-          kind: 'reread',
-          tool: 'ShellAwait',
-          args: { ...awaitArgs(row.handle, win.cursor, nextTimeoutS), cursor: win.cursor },
-          resubmitAllowed: false,
-          hint: hint || (terminal
-            ? '任务已终结，输出尚未读完：带上 nextAction.args 原样续读。'
-            : '不要重跑命令：凭 nextAction.args 续读。'),
-        });
-      }
-      if (!nextAction) {
-        nextAction = buildNextAction({
-          kind: 'await',
-          tool: 'ShellAwait',
-          args: awaitArgs(row.handle, win.cursor, nextTimeoutS),
-          resubmitAllowed: false,
-          hint: hint || '不要重跑命令：凭 nextAction.args 续查。',
-        });
-      }
-      const data = buildPendingData({
-        handle: row.handle,
-        cursor: tailTerminalEof ? null : win.cursor,
-        commitState: commitStateOf(row),
-        nextAction,
-        extra: {
-          // DRC：encoding 属内部读取元数据，不进模型面（只留 records 作为“本次交付几条”的定位）。
-          records: win.records,
-          ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && Number.isInteger(win.remainingLines) ? { remainingLines: win.remainingLines } : {}),
-          ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && Number.isInteger(win.remainingBytes) ? { remainingBytes: win.remainingBytes } : {}),
-          ...(heartbeatExtra || {}),
-          ...exitFactsFor(row),
-          ...extraData,
-        },
-      });
-      const result = {
-        protocolVersion: 1,
-        status: 'success',
-        output: win.output,
-        data,
-        meta: { complete: false, partialReason: reason },
-        task: { state: row.state, handle: row.handle, termination: row.termination },
-      };
-      // DRC：日志通道原始错误码（logUnavailable）属诊断过程，其结论已在 meta.partialReason 与
-      // nextAction.hint 中表达 → 不再写入模型面（readError 仍用于上方 readFailed 判定）。
-      return outcome.status === 'cancelled' && stopSent !== 'confirmed'
-        ? demoteCancelled(result, stopSent, row)
-        : result;
-    }
-
-    // ── 任务终结且窗口读尽 ──
-    const base = {
-      protocolVersion: 1,
-      output: win.output,
-      data: filterAgentDataSurface({
-        handle: row.handle,
-        cursor: null,
-        commitState: commitStateOf(row),
-        // records 保留；encoding/waitTicks 属内部机械量；extraData 里的 stopUnit（原始归因）被过滤，kill 保留。
-        records: win.records,
-        // W1（Nova 改进）：退出码/信号穿透（协议 §4「保留退出码」）—— 决策相关量。
-        ...exitFactsFor(row),
-        ...extraData,
-      }),
-      meta: { complete: true },
-      task: { state: row.state, handle: row.handle, termination: row.termination },
-    };
-    if (outcome.status === 'cancelled') {
-      // 与不完整输出出口相同的归因闸门：只有停止发送已确认才宣称任务 cancelled。
-      if (stopSent === 'confirmed') {
-        // B-5：再要一份 cgroup 回收证据——“停止已确认”≠“整棵树已回收”。
-        // 仅在**确证仍 populated**时降级；证据不可得（null）不改变既有行为。
-        const stillPopulated = await cgroupStillPopulated(row);
-        if (stillPopulated === true) {
-          return demoteCancelled(base, 'confirmed', row,
-            '停止命令已确认，但该 unit 的 cgroup 仍报告 populated=1（进程树未回收完毕）：不得宣称 cancelled，需再等待或运维核对。');
-        }
-        base.status = 'cancelled';
-        // 结构化终止原因（与文案同源）：exit-code / signal / core-dump / timeout / unknown
-        base.data.cause = row.cause || PARTIAL_REASON.UNKNOWN;
-        base.error = { code: 'CANCELLED', message: `任务已终止（state=cancelled, cause=${row.cause || 'cancelled'}）`, retryable: false };
-        return base;
-      }
-      return demoteCancelled(base, stopSent, row);
-    }
-    if (outcome.code) {
-      base.status = 'error';
-      // 结构化终止原因（与文案同源）：exit-code / signal / core-dump / timeout / unknown
-      base.data.cause = row.cause || PARTIAL_REASON.UNKNOWN;
-      const msg = win.output
-        ? `${outcome.code === 'TIMEOUT' ? '任务超过执行期限被终止' : '命令以非零状态结束'}（state=${row.state}${row.cause ? `, cause=${row.cause}` : ''}）；输出见 output。`
-        : `命令以非零状态结束（state=${row.state}${row.cause ? `, cause=${row.cause}` : ''}），无输出。`;
-      base.error = { code: outcome.code, message: win.output ? `${msg}\n${truncate(win.output, 8192)}` : msg, retryable: false };
-      return base;
-    }
-    base.status = 'success';
-    // 此出口仅对应 succeeded；兼容旧账本残留的 unknown，不在读取时改写历史行。
-    base.data.cause = null;
-    return base;
-  }
-
-  function truncate(s, n) {
-    if (typeof s !== 'string') return '';
-    if (s.length <= n) return s;
-    // 不切断代理对（emoji / 生僻字）：截点落在高代理时回退一位。
-    let end = n;
-    const code = s.charCodeAt(end - 1);
-    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
-    return `${s.slice(0, end)}\n…[truncated]`;
-  }
-
-  // §2.6 归因降级为模块级纯函数 demoteCancelled（导出供 controller.test.js 逐字段断言）
-
-  // ───────────────────── 参数校验（controller 侧强类型） ─────────────────────
-
-  // ───────────────────── 参数校验（controller 侧强类型） ─────────────────────
-
-  function validateRunArgs(args) {
-    if (!isPlainObject(args)) throw errWith('INVALID_ARGUMENT', 'args must be an object');
-    if (typeof args.command !== 'string' || args.command.length === 0) {
-      throw errWith('INVALID_ARGUMENT', 'field "command" must be a non-empty string');
-    }
-    if (Buffer.byteLength(args.command, 'utf8') > 1 << 20) {
-      throw errWith('INVALID_ARGUMENT', 'field "command" exceeds 1MiB');
-    }
-    if (args.cwd !== undefined) {
-      if (typeof args.cwd !== 'string' || !args.cwd.startsWith('/') || args.cwd.includes('..')) {
-        throw errWith('INVALID_ARGUMENT', 'field "cwd" must be an absolute path without ".."');
-      }
-    }
-    if (args.timeout !== undefined && (!Number.isSafeInteger(args.timeout))) {
-      throw errWith('INVALID_ARGUMENT', 'field "timeout" must be an integer number of seconds');
-    }
-    if (args.background !== undefined && typeof args.background !== 'boolean') {
-      throw errWith('INVALID_ARGUMENT', 'field "background" must be a boolean');
-    }
-  }
-
-  function validateHandleArg(args) {
-    if (!isPlainObject(args)) throw errWith('INVALID_ARGUMENT', 'args must be an object');
-    const hasHandle = typeof args.handle === 'string' && args.handle.length > 0;
-    const hasRequestId = typeof args.requestId === 'string' && args.requestId.length > 0;
-    if (args.requestId !== undefined && !hasRequestId) {
-      throw errWith('INVALID_ARGUMENT', 'field "requestId" must be a non-empty string');
-    }
-    // R07：handle 与 requestId 必须且只能提供一个（严格二选一）。
-    if (hasHandle === hasRequestId) {
-      throw errWith('INVALID_ARGUMENT', 'provide exactly one of "handle" or "requestId"');
-    }
-    if (args.cursor !== undefined && args.cursor !== null && typeof args.cursor !== 'string') {
-      throw errWith('INVALID_ARGUMENT', 'field "cursor" must be a string');
-    }
-    if (args.timeout !== undefined && !Number.isSafeInteger(args.timeout)) {
-      throw errWith('INVALID_ARGUMENT', 'field "timeout" must be an integer number of seconds');
-    }
-  }
-
-  function validateKillArg(args) {
-    if (!isPlainObject(args)) throw errWith('INVALID_ARGUMENT', 'args must be an object');
-    if (typeof args.handle !== 'string' || args.handle.length === 0) {
-      throw errWith('INVALID_ARGUMENT', 'field "handle" must be a non-empty string');
-    }
-  }
+  const resultBuilder = createResultBuilder({
+    client,
+    cgroupRoot,
+    now,
+    defaultAwaitTimeoutS,
+    maxAwaitTimeoutS,
+    confirmedStops,
+    readOutputWindow,
+    computeAnchor,
+  });
+  const {
+    awaitArgs,
+    commitStateOf,
+    finalizeResult,
+    toErrorResult,
+    buildConflictRequestResult,
+  } = resultBuilder;
 
   // ───────────────────── 生命周期 ─────────────────────
 
@@ -1360,7 +657,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       setPhase('run');                  // D 批 §3.2：业务阶段计费起点
       ready = true;
       watchLoop.start();                // R06：显式启动自主观察泵
-      scheduleExpirySweep();            // W2（Nova 改进）：启动到期清扫（unref 计时器）
+      maintenance.scheduleExpirySweep(); // W2（Nova 改进）：启动到期清扫（unref 计时器）
       return { bootId, probe, recovery: report };
     })().catch((e) => {
       initError = e;
@@ -1387,9 +684,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   function beginShutdown() {
     if (beginShutdownPromise) return beginShutdownPromise;
     closing = true;               // 单向：立即停止受理
-    cleanupCancelled = true;      // D-①：清理链可取消
-    if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer = null; }
-    if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null; }   // W2：停止到期清扫
+    maintenance.cancel();         // D-① + W2：取消清理链并停止到期清扫
     watchLoop.beginWatchShutdown(); // R06：停止新观察、取消 timer/订阅
     wakeAll();                    // 唤醒/结束已有等待
     beginShutdownPromise = Promise.resolve({ closing: true });
@@ -1409,10 +704,11 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       // R06：等在途观察收尾（不写账本），再关 store/总线
       try { await watchLoop.drainWatchWork(); } catch { /* ignore */ }
       // D-①：清理链收尾——把未完成项如实登记（不阻塞关闭、不上浮）
-      if (cleanupQueue.size > 0) {
+      const pendingCleanup = maintenance.getPendingHandles();
+      if (pendingCleanup.length > 0) {
         recoveryReport.deviations.push({
           kind: 'cleanup_incomplete_on_shutdown',
-          pending: [...cleanupQueue.keys()],
+          pending: pendingCleanup,
         });
       }
       const failures = [];
@@ -1435,80 +731,6 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       (v) => { done(); return v; },
       (e) => { done(); throw e; },
     );
-  }
-
-  /**
-   * 统一把内部异常转为 protocol-v1 错误结果（不把 message 交给 INTERNAL_ERROR 抹掉）。
-   *
-   * R11-A（确定性运行时边界不变量）：控制器是“任务型”接口，模型只照抄 data.nextAction；
-   * 任何缺 nextAction 的错误结果都会逼模型自行发明恢复动作（多一次决策、多一次出错）。
-   * 故在此兜底补齐唯一意图接口（C5 固定形态），使控制器**每条错误出口都带 data.nextAction**。
-   * 显式已带 nextAction 的调用方不受影响（保留其更精确的 kind/tool/args/hint，单一事实源不外溢）。
-   *
-   * R11-A 修订（少出错）：可只读续接的前提是“任务确实存在”。NOT_FOUND 表示 handle
-   * **不对应已登记任务**——此时给 await 会把模型导向续查一个不存在的任务（假进展）。
-   * 故仅“携 handle 且错误非 NOT_FOUND（任务存在但有瞬时故障）”才给 await；NOT_FOUND 给 none。
-   *
-   * 注意：不变量只落在控制器边界；文件工具错误不得凭空长出 Shell 恢复件（见 R08-10），
-   * 故不改共享的 normalizeProtocolV1 / buildErrorResult。
-   */
-  function toErrorResult(err, handle, extraData, meta) {
-    const result = buildErrorResult({ err, handle: handle || null, data: extraData || {}, meta: meta || {} });
-    if (!result.data.nextAction) {
-      const rawCode = err && typeof err.code === 'string' ? err.code : '';
-      const handleStr = typeof result.data.handle === 'string' ? result.data.handle : '';
-      const resumable = handleStr.length > 0 && rawCode !== 'NOT_FOUND';
-      if (resumable) {
-        result.data.nextAction = buildNextAction({
-          kind: 'await',
-          tool: 'ShellAwait',
-          args: { handle: handleStr, timeout: defaultAwaitTimeoutS },
-          resubmitAllowed: false,
-          hint: '错误后任务状态仍有效：凭 nextAction.args 用 ShellAwait 续查真实状态，不要重发 ShellRun。',
-        });
-      } else {
-        result.data.nextAction = buildNextAction({
-          kind: 'none',
-          resubmitAllowed: false,
-          hint: rawCode === 'NOT_FOUND'
-            ? 'handle 不对应已登记任务（不据此推断任务未运行）：核对 handle/requestId，勿用新键重跑。'
-            : '任务未登记 handle，无可靠自动续接：先消除本错误，再自行判断是否重发；不要用新请求键重跑。',
-        });
-      }
-    }
-    return result;
-  }
-
-  /** R07：请求键冲突/过期 → 公开 CONFLICT（不新增公开错误码）。 */
-  function buildConflictRequestResult(requestId, internalCode, existing = null) {
-    const expired = internalCode === 'REQUEST_EXPIRED';
-    const existingHandle = !expired && existing && typeof existing.handle === 'string' && existing.handle ? existing.handle : null;
-    const existingState = !expired && existing && typeof existing.state === 'string' && existing.state ? existing.state : null;
-    const summarySuffix = existingHandle
-      ? ` (existingHandle=${existingHandle}${existingState ? `, existingState=${existingState}` : ''})`
-      : '';
-    return {
-      protocolVersion: 1,
-      status: 'error',
-      output: '',
-      data: {
-        requestId,
-        ...(expired ? { requestExpired: true } : {}),
-        ...(existingHandle ? { existingHandle } : {}),
-        ...(existingState ? { existingState } : {}),
-        nextAction: buildNextAction({ kind: 'needs_operator', resubmitAllowed: false, hint: expired
-          ? '请求键已过期（任务墓碑仍在）：本次拒绝；停止自动动作，交人工核对。'
-          : '同一请求键已映射到不同参数指纹：本次拒绝；停止自动动作，交人工核对。' }),
-      },
-      error: {
-        code: 'CONFLICT',
-        message: expired
-          ? `ShellRun: requestId ${requestId} is expired (request tombstone retained); refusing to create a new task for the same key.`
-          : `ShellRun: requestId ${requestId} already maps to a different command/fingerprint${summarySuffix}; refusing to submit again.`,
-        retryable: false,
-      },
-      meta: { complete: true },
-    };
   }
 
   // ───────────────────── run ─────────────────────
@@ -2151,7 +1373,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     beginShutdown,
     shutdown,
     // D-① 清理链内省（仅 evidence/宿主诊断用；**不进协议结果、不进模型可见输出**）
-    getCleanupStats: () => ({ ...cleanupStats, pending: cleanupQueue.size }),
+    getCleanupStats: () => maintenance.getStats(),
     // R06：自主观察泵内省（仅诊断；不进协议结果）
     getWatchStats: () => watchLoop.getStats(),
     // D 批 §3.2：client 方法调用数内省（只读；不进协议结果、不进模型可见输出）。
@@ -2164,7 +1386,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     // D 批 §3.2 补测：D-Bus 真实总线请求数（发送边界计数；与「方法调用数」区分）。
     getDbusCallStats: () => getDbusCallStats(),
     // A① 审计内省：ControlGroup 等关键属性读失败去重告警记录（仅诊断，不进协议结果）。
-    getMissingPropDiagnostics: () => ({ warned: Array.from(warnedMissingProps) }),
+    getMissingPropDiagnostics: () => resultBuilder.getMissingPropDiagnostics(),
   };
 }
 
