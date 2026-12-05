@@ -21,6 +21,7 @@ const {
 const { resolveToCwd } = require('../Kernel/path-utils.js');
 const { fail } = require('../Kernel/errors.js');
 const { readBytesObservation, assertTextBytes } = require('../Kernel/file-evidence.js');
+const { decodeReadRanges } = require('../runtime/decode.js');
 
 /**
  * 渲染符号地图正文 (人类/LLM 可读)
@@ -85,9 +86,19 @@ async function readSingleFile(args, ctx = {}) {
     const { path: p } = args || {};
     let offset = args?.offset;
     let limit = args?.limit;
+    let ranges;
     const expectedHash = args?.expectedHash;
     if (!p || typeof p !== 'string') {
         fail('INVALID_ARGUMENT', 'ReadFile: "path" (string) is required.');
+    }
+    if (args?.ranges !== undefined) {
+        if (offset !== undefined && offset !== null) {
+            fail('INVALID_ARGUMENT', 'ReadFile: cannot combine "ranges" with "offset".');
+        }
+        if (limit !== undefined && limit !== null) {
+            fail('INVALID_ARGUMENT', 'ReadFile: cannot combine "ranges" with "limit".');
+        }
+        ranges = decodeReadRanges(args.ranges);
     }
     if (offset !== undefined && offset !== null) {
         offset = Number(offset);
@@ -179,6 +190,67 @@ async function readSingleFile(args, ctx = {}) {
     const textContent = buffer.toString('utf-8');
     const allLines = splitLinesForCounting(textContent);
     const totalFileLines = allLines.length;
+
+    // ── Wave 2：单文件多区间只读（一次读取全文并同源派生 SHA-256，按区段切片交付）──
+    if (ranges !== undefined) {
+        const deliveredRanges = [];
+        const blocks = [];
+        let selectedFileLines = 0;
+        for (let i = 0; i < ranges.length; i++) {
+            const [start, end] = ranges[i];
+            if (totalFileLines > 0 && start > totalFileLines) {
+                fail('INVALID_ARGUMENT',
+                    `ReadFile: ranges[${i}] start line ${start} is beyond end of file (file has ${totalFileLines} lines; valid range is 1..${totalFileLines}).`);
+            }
+            if (totalFileLines === 0) {
+                deliveredRanges.push([start, end]);
+                blocks.push(`=== [L${start}-L${end}/0] ===\n`);
+                continue;
+            }
+            const clampedEnd = Math.min(end, totalFileLines);
+            const sliceLines = allLines.slice(start - 1, clampedEnd);
+            selectedFileLines += sliceLines.length;
+            deliveredRanges.push([start, clampedEnd]);
+            blocks.push(`=== [L${start}-L${clampedEnd}/${totalFileLines}] ===\n${sliceLines.join('\n')}`);
+        }
+        const combined = blocks.join('\n\n');
+        const truncation = truncator.truncateHead(combined);
+        const isTruncated = truncation.truncated === true;
+        const truncationKind = isTruncated ? (truncation.truncatedBy || TRUNCATION_KIND.BYTES) : undefined;
+        let outputText = truncation.content;
+        if (isTruncated) {
+            outputText += `\n\n[Ranges output truncated (${formatSize(budget.maxBytes)} / ${budget.maxLines} lines limit). Narrow ranges or read fewer ranges per call.]`;
+        }
+        const actionableOutput = `${outputText}\n\n[FILE_HASH: ${actualHash}]`;
+        const details = {
+            totalLines: totalFileLines,
+            outputLines: isTruncated ? truncation.outputLines : selectedFileLines,
+            truncated: isTruncated,
+            truncatedBy: truncation.truncatedBy,
+            truncationKind,
+            ranges: deliveredRanges,
+            size: obs.stat.size,
+            mtime: obs.stat.mtime.getTime(),
+            mode: (obs.stat.mode & 0o777).toString(8),
+            path: obs.path,
+            requestedPath: p,
+            baseHash: actualHash,
+            hashAlgorithm: 'sha256',
+        };
+        if (isTruncated) {
+            const { none } = require('../runtime/next-action.js');
+            details.nextAction = none({
+                hint: 'Selected ranges exceeded the response budget; narrow the ranges or read fewer ranges per call.',
+            });
+        }
+        return {
+            protocolVersion: 1,
+            status: 'success',
+            output: actionableOutput,
+            data: details,
+            meta: isTruncated ? { complete: false, partialReason: 'limit' } : { complete: true },
+        };
+    }
 
     let startLine = 0;
     if (offset !== undefined && offset !== null) {

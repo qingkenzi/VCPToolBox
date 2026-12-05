@@ -127,10 +127,49 @@ function decodeExpectedHash(value, tool) {
 }
 
 const MAX_BATCH_READ_PATHS = 20;
+const MAX_READ_RANGES = 20;
+
+/**
+ * 解码单文件多区间参数 ranges：接受 [[start, end], ...] 或 [{ start, end }, ...]（原生数组或 JSON 字符串），
+ * 统一归一为 Array<[number, number]>（1-based 闭区间，start >= 1 且 end >= start）。
+ */
+function decodeReadRanges(rawRanges) {
+  const parsed = decodeJsonContainer(rawRanges, 'ReadFile', 'ranges');
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw invalid('ReadFile: "ranges" must be a non-empty array of [start, end] line pairs.');
+  }
+  if (parsed.length > MAX_READ_RANGES) {
+    throw invalid(`ReadFile: "ranges" exceeds maximum of ${MAX_READ_RANGES} ranges.`);
+  }
+  return parsed.map((item, idx) => {
+    let startRaw;
+    let endRaw;
+    if (Array.isArray(item)) {
+      if (item.length !== 2) {
+        throw invalid(`ReadFile: ranges[${idx}] must be a [start, end] pair of length 2.`);
+      }
+      [startRaw, endRaw] = item;
+    } else if (isPlainObject(item)) {
+      startRaw = item.start;
+      endRaw = item.end;
+    } else {
+      throw invalid(`ReadFile: ranges[${idx}] must be a [start, end] array or {start, end} object.`);
+    }
+    const start = decodeSafePositiveInt(startRaw, 'ReadFile', `ranges[${idx}].start`);
+    const end = decodeSafePositiveInt(endRaw, 'ReadFile', `ranges[${idx}].end`);
+    if (start === undefined || end === undefined) {
+      throw invalid(`ReadFile: ranges[${idx}] requires both positive integer start and end.`);
+    }
+    if (end < start) {
+      throw invalid(`ReadFile: ranges[${idx}] end (${end}) must be >= start (${start}).`);
+    }
+    return [start, end];
+  });
+}
 
 /**
  * 解码 ReadFile 参数。
- * 单文件返回 { path, offset?, limit?, expectedHash? }；批量读返回 { paths: Array<{ path, offset?, limit?, expectedHash? }> }。
+ * 单文件返回 { path, offset?, limit?, ranges?, expectedHash? }；批量读返回 { paths: Array<{ path, offset?, limit?, expectedHash? }> }。
  * 其余宿元信息（cwd/authorization/maid 等）一律丢弃；path 必须为长度>0 的字符串且不额外 trim。
  */
 function decodeReadArgs(raw) {
@@ -140,6 +179,9 @@ function decodeReadArgs(raw) {
   if (raw.paths !== undefined) {
     if (raw.path !== undefined) {
       throw invalid('ReadFile: cannot combine "paths" with "path".');
+    }
+    if (raw.ranges !== undefined) {
+      throw invalid('ReadFile: cannot combine "paths" with "ranges".');
     }
     if (raw.expectedHash !== undefined && raw.expectedHash !== null) {
       throw invalid('ReadFile: cannot combine top-level "expectedHash" with "paths"; specify expectedHash per item instead.');
@@ -189,10 +231,20 @@ function decodeReadArgs(raw) {
     throw invalid('ReadFile: "path" must be a non-empty string.');
   }
   const decoded = { path: p };
-  const offset = decodeSafePositiveInt(raw.offset, 'ReadFile', 'offset');
-  if (offset !== undefined) decoded.offset = offset;
-  const limit = decodeSafePositiveInt(raw.limit, 'ReadFile', 'limit');
-  if (limit !== undefined) decoded.limit = limit;
+  if (raw.ranges !== undefined) {
+    if (raw.offset !== undefined) {
+      throw invalid('ReadFile: cannot combine "ranges" with "offset".');
+    }
+    if (raw.limit !== undefined) {
+      throw invalid('ReadFile: cannot combine "ranges" with "limit".');
+    }
+    decoded.ranges = decodeReadRanges(raw.ranges);
+  } else {
+    const offset = decodeSafePositiveInt(raw.offset, 'ReadFile', 'offset');
+    if (offset !== undefined) decoded.offset = offset;
+    const limit = decodeSafePositiveInt(raw.limit, 'ReadFile', 'limit');
+    if (limit !== undefined) decoded.limit = limit;
+  }
   // R02：ReadFile 可选 expectedHash，用于版本绑定续页；缺省允许第一次独立观察。
   const expectedHash = decodeExpectedHash(raw.expectedHash, 'ReadFile');
   if (expectedHash !== undefined) decoded.expectedHash = expectedHash;
@@ -209,6 +261,7 @@ module.exports = {
   decodeJsonContainer,
   // ReadFile 专用（保持既有导出与签名不变）
   decodeReadArgs,
+  decodeReadRanges,
   decodeExpectedHash,
   FULL_SHA256_HEX,
 };
