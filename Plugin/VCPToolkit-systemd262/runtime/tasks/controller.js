@@ -150,10 +150,19 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   const stopWaitMs = positive(policy.stopWaitMs, (policy.stopGraceMs || LIMITS.DEFAULT_STOP_GRACE_MS) + 5000);
   const defaultAwaitTimeoutS = positive(policy.defaultAwaitTimeoutS, DEFAULTS.defaultAwaitTimeoutS);
   const maxAwaitTimeoutS = Math.min(90, Math.max(defaultAwaitTimeoutS, Math.floor((hostTimeoutMs - reserveMs) / 1000) - 20));
+  const readMaxRecords = Math.min(1024, positive(policy.readMaxRecords, DEFAULTS.readMaxRecords));
+  const readMaxBytes = positive(policy.readMaxBytes, DEFAULTS.readMaxBytes);
+  const defaultSlackEnabled = readMaxBytes >= 2048 && readMaxRecords >= 20;
   const readLimits = {
-    maxRecords: Math.min(1024, positive(policy.readMaxRecords, DEFAULTS.readMaxRecords)),
-    maxBytes: positive(policy.readMaxBytes, DEFAULTS.readMaxBytes),
+    maxRecords: readMaxRecords,
+    maxBytes: readMaxBytes,
     maxMessageBytes: 64 * 1024,
+    tailSlackLines: Number.isSafeInteger(policy.readTailSlackLines) && policy.readTailSlackLines >= 0
+      ? policy.readTailSlackLines
+      : (defaultSlackEnabled ? DEFAULTS.readTailSlackLines : 0),
+    tailSlackBytes: Number.isSafeInteger(policy.readTailSlackBytes) && policy.readTailSlackBytes >= 0
+      ? policy.readTailSlackBytes
+      : (defaultSlackEnabled ? DEFAULTS.readTailSlackBytes : 0),
   };
   const reservation = {
     maxConcurrent: Number.isInteger(policy.maxConcurrent) ? policy.maxConcurrent : LIMITS.DEFAULT_MAX_CONCURRENT,

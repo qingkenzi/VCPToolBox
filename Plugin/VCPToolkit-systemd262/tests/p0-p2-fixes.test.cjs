@@ -119,9 +119,55 @@ test('P0-2: decodeShellAwaitArgs 支持 tail(1..500) 并与 cursor 互斥', () =
   );
 });
 
-test('P0-2: 默认窗口预算为 160 行 / 5400 字节（对齐宿主外层截断安全垫）', () => {
+test('P0-2 / Wave 1: 默认窗口预算为 160 行 / 12288 字节，并配置 5 行 / 512 字节尾余宽容', () => {
   assert.equal(DEFAULTS.readMaxRecords, 160);
-  assert.equal(DEFAULTS.readMaxBytes, 5400);
+  assert.equal(DEFAULTS.readMaxBytes, 12288);
+  assert.equal(DEFAULTS.readTailSlackLines, 5);
+  assert.equal(DEFAULTS.readTailSlackBytes, 512);
+});
+
+test('Wave 1: journal.readWindow 尾余宽容在 endOfLog 且剩余≤阈值时并入本页，超阈值或非末尾仍分页', async () => {
+  const identity = { handle: HANDLE, installId: 'inst-p0p2', bootId: BOOT, unit: UNIT, systemdInvocationId: INVOCATION };
+  const recs = [
+    { journalCursor: 'jc-s1', message: Buffer.from('a'.repeat(10)), encoding: 'utf8' },
+    { journalCursor: 'jc-s2', message: Buffer.from('b'.repeat(10)), encoding: 'utf8' },
+    { journalCursor: 'jc-s3', message: Buffer.from('c'.repeat(10)), encoding: 'utf8' },
+  ];
+
+  const readerEnd = createJournalReader({
+    backend: { async read() { return { records: recs, nextJournalCursor: null, endOfLog: true }; } },
+  });
+  // 1. endOfLog=true 且剩余 1 行 / 10 字节 <= 尾余阈值（5 行 / 512 字节）→ 直接并入本页吐完
+  const absorbed = await readerEnd.readWindow(identity, null, {
+    maxRecords: 10, maxBytes: 25, maxMessageBytes: 1024, tailSlackLines: 5, tailSlackBytes: 512,
+  });
+  assert.equal(absorbed.code, 'OK_END');
+  assert.equal(absorbed.complete, true);
+  assert.equal(absorbed.partialReason, null);
+  assert.equal(absorbed.nextCursor, null);
+  assert.equal(absorbed.records.length, 3);
+
+  // 2. 剩余字节超出 tailSlackBytes → 不吸收，仍按 limit 分页
+  const overSlack = await readerEnd.readWindow(identity, null, {
+    maxRecords: 10, maxBytes: 25, maxMessageBytes: 1024, tailSlackLines: 5, tailSlackBytes: 5,
+  });
+  assert.equal(overSlack.code, 'OK_LIMIT');
+  assert.equal(overSlack.complete, false);
+  assert.equal(overSlack.records.length, 2);
+  assert.equal(overSlack.remainingLines, 1);
+  assert.equal(overSlack.remainingBytes, 10);
+
+  // 3. endOfLog=false（后方仍有未读日志）→ 不触发尾余吸收，继续分页
+  const readerMore = createJournalReader({
+    backend: { async read() { return { records: recs, nextJournalCursor: 'jc-next', endOfLog: false }; } },
+  });
+  const notEnd = await readerMore.readWindow(identity, null, {
+    maxRecords: 10, maxBytes: 25, maxMessageBytes: 1024, tailSlackLines: 5, tailSlackBytes: 512,
+  });
+  assert.equal(notEnd.code, 'OK_LIMIT');
+  assert.equal(notEnd.complete, false);
+  assert.equal(notEnd.records.length, 2);
+  assert.ok(notEnd.nextCursor);
 });
 
 test('P0-2: ShellAwait(tail) 终态跨页直读尾部 N 行且头部跳过时不伪造 complete', async (t) => {

@@ -116,10 +116,13 @@ function sliceMessage(buffer, start, budget) {
 function normalizeLimits(limits) {
   const l = limits || {};
   const pick = (k, dflt) => (Number.isSafeInteger(l[k]) && l[k] > 0 ? l[k] : dflt);
+  const pickNonNeg = (k, dflt) => (Number.isSafeInteger(l[k]) && l[k] >= 0 ? l[k] : dflt);
   return {
     maxRecords: pick('maxRecords', DEFAULTS.maxRecords),
     maxBytes: pick('maxBytes', DEFAULTS.maxBytes),
     maxMessageBytes: pick('maxMessageBytes', DEFAULTS.maxMessageBytes),
+    tailSlackLines: pickNonNeg('tailSlackLines', 0),
+    tailSlackBytes: pickNonNeg('tailSlackBytes', 0),
   };
 }
 
@@ -284,6 +287,43 @@ function createJournalReader(options) {
         if (nb.length === 0) continue;
         remainingLines += 1;
         remainingBytes += nb.length;
+      }
+    }
+
+    // Wave 1 尾余宽容：已见日志末尾（endOfLog=true）、非巨行分片且剩余量落入小尾余阈值时，
+    // 直接并入本页一次吐完，消灭“为了最后 1–5 行多跑一轮 ShellAwait”的无效分页。
+    if (
+      partial === 'limit'
+      && !cut
+      && records.length > 0
+      && out.endOfLog === true
+      && lim.tailSlackLines > 0
+      && lim.tailSlackBytes > 0
+      && unconsumedStartIdx >= 0
+      && unconsumedStartIdx < rawList.length
+      && remainingLines <= lim.tailSlackLines
+      && remainingBytes <= lim.tailSlackBytes
+    ) {
+      let canAbsorb = true;
+      const tailItems = [];
+      for (let i = unconsumedStartIdx; i < rawList.length; i += 1) {
+        const raw = rawList[i];
+        const nb = normalizeMessageBuf(raw);
+        if (nb.length > lim.maxMessageBytes) { canAbsorb = false; break; }
+        const rawEnc = raw.encoding === 'non-utf8' ? 'non-utf8' : 'utf8';
+        const enc = (rawEnc === 'non-utf8' || !isUtf8(nb)) ? 'non-utf8' : 'utf8';
+        tailItems.push({ journalCursor: raw.journalCursor, message: nb, encoding: enc, cut: false, realtime: raw.realtime });
+      }
+      if (canAbsorb) {
+        for (const item of tailItems) {
+          records.push(item);
+          resumeJc = item.journalCursor;
+          resumeOff = item.message.length;
+        }
+        partial = null;
+        breakJc = null;
+        remainingLines = 0;
+        remainingBytes = 0;
       }
     }
 
