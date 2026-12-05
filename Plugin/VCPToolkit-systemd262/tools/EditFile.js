@@ -32,7 +32,8 @@ function prepareEditArguments(input) {
     const args = { ...input };
     const isSingleEdit = (v) =>
         v && typeof v === 'object' && !Array.isArray(v) &&
-        typeof v.oldText === 'string' && typeof v.newText === 'string';
+        typeof v.newText === 'string' &&
+        (typeof v.oldText === 'string' || (typeof v.startAnchor === 'string' && typeof v.endAnchor === 'string'));
     if (typeof args.edits === 'string') {
         // B-6：字符串形态走共享原语（唯一事实源）。解析失败即 INVALID_ARGUMENT 并带可行动提示。
         const parsed = decodeJsonContainer(args.edits, 'EditFile', 'edits');
@@ -67,16 +68,33 @@ function validateEditInput(input) {
     for (let i = 0; i < input.edits.length; i++) {
         const e = input.edits[i];
         if (!e || typeof e !== 'object' || Array.isArray(e)) {
-            fail('INVALID_ARGUMENT', `EditFile: edits[${i}] must be an object with string oldText and newText.`);
+            fail('INVALID_ARGUMENT', `EditFile: edits[${i}] must be an object with string oldText and newText (or startAnchor/endAnchor and newText).`);
         }
-        if (typeof e.oldText !== 'string') {
-            fail('INVALID_ARGUMENT', `EditFile: edits[${i}].oldText must be a string.`);
+        const hasOld = e.oldText !== undefined;
+        const hasAnchor = e.startAnchor !== undefined || e.endAnchor !== undefined;
+        if (hasOld && hasAnchor) {
+            fail('INVALID_ARGUMENT', `EditFile: edits[${i}] cannot combine oldText with startAnchor/endAnchor.`);
         }
-        if (typeof e.newText !== 'string') {
-            fail('INVALID_ARGUMENT', `EditFile: edits[${i}].newText must be a string (use "" to delete).`);
-        }
-        if (e.oldText.length === 0) {
-            fail('INVALID_ARGUMENT', `EditFile: edits[${i}].oldText must not be empty.`);
+        if (hasAnchor) {
+            if (typeof e.startAnchor !== 'string' || e.startAnchor.length === 0) {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}].startAnchor must be a non-empty string.`);
+            }
+            if (typeof e.endAnchor !== 'string' || e.endAnchor.length === 0) {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}].endAnchor must be a non-empty string.`);
+            }
+            if (typeof e.newText !== 'string') {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}].newText must be a string (use "" to delete).`);
+            }
+        } else {
+            if (typeof e.oldText !== 'string') {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}].oldText must be a string.`);
+            }
+            if (typeof e.newText !== 'string') {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}].newText must be a string (use "" to delete).`);
+            }
+            if (e.oldText.length === 0) {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}].oldText must not be empty.`);
+            }
         }
     }
     // expectedHash 执行时必填：64-hex SHA-256，允许大小写；拒绝旧 12 位采样值。
@@ -118,16 +136,64 @@ function restoreLineEndings(text, ending) {
  * 在 LF 归一化的文本上定位（文件行尾已确认单一），最终由调用方恢复行尾。
  */
 function applyEdits(normalizedContent, edits, path) {
-    const nEdits = edits.map((e) => ({
-        oldText: normalizeToLF(e.oldText),
-        newText: normalizeToLF(e.newText),
-    }));
+    const nEdits = edits.map((e, i) => {
+        const hasAnchor = e.startAnchor !== undefined || e.endAnchor !== undefined;
+        if (hasAnchor && e.oldText !== undefined) {
+            fail('INVALID_ARGUMENT', `EditFile: edits[${i}] cannot combine oldText with startAnchor/endAnchor in ${path}.`);
+        }
+        if (hasAnchor) {
+            return {
+                kind: 'anchor',
+                startAnchor: normalizeToLF(e.startAnchor),
+                endAnchor: normalizeToLF(e.endAnchor),
+                newText: normalizeToLF(e.newText),
+            };
+        }
+        return {
+            kind: 'exact',
+            oldText: normalizeToLF(e.oldText),
+            newText: normalizeToLF(e.newText),
+        };
+    });
     for (let i = 0; i < nEdits.length; i++) {
-        if (nEdits[i].oldText.length === 0) {
+        if (nEdits[i].kind === 'anchor') {
+            if (nEdits[i].startAnchor.length === 0 || nEdits[i].endAnchor.length === 0) {
+                fail('INVALID_ARGUMENT', `EditFile: edits[${i}] startAnchor and endAnchor must be non-empty in ${path}.`);
+            }
+        } else if (nEdits[i].oldText.length === 0) {
             fail('INVALID_ARGUMENT', `EditFile: edits[${i}].oldText must not be empty in ${path}.`);
         }
     }
     const matches = nEdits.map((e, i) => {
+        if (e.kind === 'anchor') {
+            const startFirst = normalizedContent.indexOf(e.startAnchor);
+            if (startFirst === -1) {
+                fail('INVALID_ARGUMENT',
+                    `EditFile: could not find edits[${i}].startAnchor in ${path}. Anchors must match exactly (whitespace and newlines included).`);
+            }
+            if (normalizedContent.indexOf(e.startAnchor, startFirst + 1) !== -1) {
+                fail('INVALID_ARGUMENT',
+                    `EditFile: edits[${i}].startAnchor matches more than once (including overlapping matches) in ${path}; it must be unique.`);
+            }
+            const endFirst = normalizedContent.indexOf(e.endAnchor);
+            if (endFirst === -1) {
+                fail('INVALID_ARGUMENT',
+                    `EditFile: could not find edits[${i}].endAnchor in ${path}. Anchors must match exactly (whitespace and newlines included).`);
+            }
+            if (normalizedContent.indexOf(e.endAnchor, endFirst + 1) !== -1) {
+                fail('INVALID_ARGUMENT',
+                    `EditFile: edits[${i}].endAnchor matches more than once (including overlapping matches) in ${path}; it must be unique.`);
+            }
+            if (endFirst < startFirst + e.startAnchor.length) {
+                fail('INVALID_ARGUMENT',
+                    `EditFile: edits[${i}].endAnchor must appear after startAnchor without overlapping in ${path}.`);
+            }
+            return {
+                index: startFirst,
+                length: (endFirst + e.endAnchor.length) - startFirst,
+                newText: e.newText,
+            };
+        }
         const first = normalizedContent.indexOf(e.oldText);
         if (first === -1) {
             fail('INVALID_ARGUMENT',
