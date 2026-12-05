@@ -37,6 +37,7 @@
     "taskController.retentionDays": "string",
     "taskController.requestRetentionDays": "string",
     "taskController.expirySweepIntervalMs": "string",
+    "taskController.cursorSecret": "string",
     "budget.maxBytes": "string",
     "budget.maxLines": "string"
   },

@@ -21,6 +21,7 @@
 | `taskController.retentionDays` | `7` | 任务记录保留天数（动态接入：计算 `tasks.expires_at`；未设则保底默认 7 天） |
 | `taskController.requestRetentionDays` | `30` | 请求墓碑保留天数（动态接入：透传至 `policy.requestRetentionDays`） |
 | `taskController.expirySweepIntervalMs` | `3600000` | 到期清扫间隔毫秒（动态接入：驱动 `scheduleExpirySweep` 定时器周期；未设则保底 1 小时） |
+| `taskController.cursorSecret` | `<随机 64 位十六进制>` | 游标 HMAC-SHA256 密钥（同时注入 controller 铸造与 reader 解码；未设时按插件目录路径确定性派生，变更并重启仅使重启前未读尽的旧游标失效） |
 
 > **保留与清扫键生效机制（2026-11-28 已接通）**：以上 3 个键已通过 `plugin-manifest.json`（`configSchema`）与 `VCPToolkit.js::createConfiguredTaskController` 统一校验并注入 `policy`。其中 `retentionDays` 动态参与 `tasks.expires_at` 到期时间戳计算，`expirySweepIntervalMs` 动态控制后台垃圾清扫发条节拍，若未配置或填空则安全回退至代码默认值（7 天 / 1 小时）。
 
