@@ -493,3 +493,78 @@ test('262opt-4: REQUEST_CONFLICT 透传 existingHandle/existingState，DRC 白�
   assert.equal(r.data.nextAction.kind, 'needs_operator');
   assert.equal(r.data.nextAction.resubmitAllowed, false);
 });
+
+test('262opt-5: createTaskController 透传 policy.slice 与 policy.extraPath 至 client.start', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp-pass-'));
+  const tasks = new Map();
+  let started = null;
+  const store = {
+    async open() {}, async close() {},
+    async getTask(h) { const row = tasks.get(h); return { task: row ? { ...row } : null }; },
+    async lookupRequest() { return { kind: 'missing' }; },
+    async listUnresolved() { return { tasks: [] }; },
+    async expireConfirmed() { return { removed: 0, handles: [] }; },
+    async stats() { return {}; },
+    async createIntent(task) {
+      const row = {
+        revision: 0, state: task.state || 'queued', start_outcome: 'not_sent',
+        termination: 'not_requested', stop_dispatch_state: 'not_sent',
+        recovery_stalled: false, recovery_no_progress: 0, recovery_progress_key: null,
+        systemd_invocation_id: null, stop_requested_at: null, stop_request_id: null, stop_ack_at: null,
+        ...task,
+      };
+      tasks.set(row.handle, row);
+      return { created: true, task: { ...row } };
+    },
+    async markStartAttempted(h, { state }) {
+      const row = tasks.get(h); row.state = state || 'starting'; row.revision += 1;
+      return { changed: true, task: { ...row } };
+    },
+    async recordStartOutcome(h, { startOutcome, state, patch }) {
+      const row = tasks.get(h); if (patch) Object.assign(row, patch);
+      row.start_outcome = startOutcome; if (state) row.state = state; row.revision += 1;
+      return { changed: true, task: { ...row } };
+    },
+    async applyEvidence(h, patch) {
+      const row = tasks.get(h); Object.assign(row, patch); row.revision += 1;
+      return { changed: true, task: { ...row } };
+    },
+    async importReceipt() { return { imported: false, duplicate: true, task: null }; },
+  };
+  const client = {
+    async connect() {}, async probe() { return { ok: true }; }, async disconnect() {},
+    async subscribe() { return () => {}; }, async resetFailed() {},
+    async inspect() { return null; }, async stop() { return {}; },
+    async start(req) { started = req; return { jobId: 'job-pass-1' }; },
+  };
+  const ctrl = createTaskController({
+    store,
+    client,
+    reader: { async readWindow() { return { code: 'OK_END', records: [], nextCursor: null, complete: true }; } },
+    policy: {
+      unitPrefix: 'vcp-g0-', installId: 'inst-p0p2', bootId: BOOT,
+      helperPath: path.join(dir, 'h'), helperReceiptDir: dir,
+      slice: 'custom-test.slice',
+      extraPath: '/opt/custom-pass/bin',
+    },
+  });
+  t.after(async () => {
+    try { await ctrl.shutdown(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  await ctrl.initialize();
+  await ctrl.run({ command: 'echo pass', cwd: dir, requestId: 'req-pass-1', background: true });
+
+  assert.ok(started && Array.isArray(started.props), 'client.start must receive encoded bus properties');
+  const propVal = (name) => {
+    const hit = started.props.find(([k]) => k === name);
+    if (!hit) return undefined;
+    const v = hit[1];
+    return v && Object.prototype.hasOwnProperty.call(v, 'value') ? v.value : v && v._v;
+  };
+  assert.equal(propVal('Slice'), 'custom-test.slice');
+  const env = propVal('Environment');
+  assert.ok(Array.isArray(env));
+  assert.ok(env.includes('NO_COLOR=1'));
+  assert.ok(env.includes('TERM=dumb'));
+  assert.ok(env.some((e) => e.startsWith('PATH=/opt/custom-pass/bin')));
+});

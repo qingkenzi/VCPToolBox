@@ -1578,6 +1578,8 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           memorySwapMaxBytes: policy.memorySwapMaxBytes ?? 0,
           tasksMax: policy.tasksMax ?? 256,
           cpuPercent: policy.cpuPercent ?? 200,
+          slice: policy.slice,
+          extraPath: policy.extraPath,
         }, {
           cwd, helperPath: policy.helperPath, helperReceiptDir: policy.helperReceiptDir,
         });
