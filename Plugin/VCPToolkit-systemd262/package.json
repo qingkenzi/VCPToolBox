@@ -18,7 +18,6 @@
   "license": "ISC",
   "dependencies": {
     "better-sqlite3": "^12.4.1",
-    "dbus-next": "^0.10.2",
-    "fs-ext": "^2.1.1"
+    "dbus-next": "^0.10.2"
   }
 }

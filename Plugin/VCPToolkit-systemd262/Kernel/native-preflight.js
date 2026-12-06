@@ -9,11 +9,12 @@
  *    物理失败**降级为场景感知**（逐工具给出可行动原因），而不是把整个插件封死。
  *
  * 为什么必须有：
- *  - fs-ext / better-sqlite3 是**预编译绑定 Node ABI 的 .node**（fs-ext 经 nan，
- *    better-sqlite3 为 N-API）。同一台机器上常存多个 Node（如 systemd 用 Node 24/ABI 137，
- *    PATH 上的 node 为 Node 22/ABI 127）；用**非构建宿主**的解释器拉起插件时
+ *  - better-sqlite3 是**预编译绑定 Node ABI 的 .node**（N-API）。同一台机器上常存多个
+ *    Node（如 systemd 用 Node 24/ABI 137，PATH 上的 node 为 Node 22/ABI 127）；
+ *    用**非构建宿主**的解释器拉起插件时
  *    dlopen 抛 ERR_DLOPEN_FAILED。若该失败被当作全局 init 失败，连**不需要任何原生依赖**
  *    的 ReadFile/WriteFile/EditFile/Search 也会一并失效。
+ *    独占锁已改由 native/vcp-task-helper 的 lock 子命令承担，不再是 Node 原生扩展。
  *  - 预检把“能否用”与“用哪个后端”分离，是 n 最小化的前提：模型不该因为一个可选
  *    子系统的物理细节而收到“框架坏了”。
  *
@@ -76,7 +77,7 @@ function probeBetterSqlite3(opts = {}) {
 
 /**
  * 探测单个原生模块。
- * @param {string} name 模块名（如 'fs-ext'）
+ * @param {string} name 模块名（如 'better-sqlite3'）
  * @param {{DatabaseCtor?:Function}} [opts]
  * @returns {{name:string, ok:boolean, code?:string, message?:string, rawMessage?:string}}
  *   message    —— 首行（日志/单行友好）

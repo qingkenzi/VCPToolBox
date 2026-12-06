@@ -2,7 +2,8 @@
  * VCPToolkit / Kernel / path-utils.js
  * 同源: pi coding-agent dist/core/tools/path-utils.js (CJS 移植,精简)
  *
- * 相对路径一律按内核工作目录(VCP_TOOLKIT_CWD,缺省 /opt/VCPToolBox)解析,
+ * 相对路径一律按内核工作目录解析：优先 VCP_TOOLKIT_CWD，缺省由插件目录反推仓库根目录
+ * （Plugin/<plugin-name> 的上两级），不再硬编码任何宿主机绝对路径。
  * 与 PluginManager 拉起插件时的 cwd 解耦,防"以为在 A 目录实际在 /root"一类静默错位。
  * 沙箱策略: 相对路径解析后若逃逸出 base 根, 直接抛错拒绝; 绝对路径不做根约束(manifest 声明的绝对路径读写能力)。
  *
@@ -23,7 +24,21 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const DEFAULT_CWD = process.env.VCP_TOOLKIT_CWD || '/opt/VCPToolBox';
+const PLUGIN_DIR = path.resolve(__dirname, '..');
+
+/** 由插件目录反推仓库根目录：<repo>/Plugin/<plugin-name> → <repo>。 */
+function deriveRepoRoot() {
+    return path.resolve(PLUGIN_DIR, '..', '..');
+}
+
+/** 内核工作目录：VCP_TOOLKIT_CWD 优先；缺省由插件目录反推仓库根目录。 */
+function resolveDefaultCwd() {
+    const fromEnv = process.env.VCP_TOOLKIT_CWD;
+    if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) return path.resolve(fromEnv.trim());
+    return deriveRepoRoot();
+}
+
+const DEFAULT_CWD = resolveDefaultCwd();
 
 /** 构造逃逸错误（唯一出口，保证 code 一致）。 */
 function escapeError(p, resolvedBase) {
@@ -57,7 +72,7 @@ function realpathNearestExisting(target) {
 }
 
 function resolveToCwd(p, cwd) {
-    const base = cwd || DEFAULT_CWD;
+    const base = cwd || resolveDefaultCwd();
     let target;
     if (path.isAbsolute(p)) {
         target = path.normalize(p);
@@ -84,4 +99,4 @@ function resolveToCwd(p, cwd) {
     return target;
 }
 
-module.exports = { resolveToCwd, realpathNearestExisting, DEFAULT_CWD };
+module.exports = { resolveToCwd, realpathNearestExisting, resolveDefaultCwd, deriveRepoRoot, DEFAULT_CWD };

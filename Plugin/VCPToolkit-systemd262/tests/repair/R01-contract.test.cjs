@@ -207,17 +207,17 @@ bounded('R01-06 失败归因：Node ABI / 架构ELF / 系统库 / 模块缺失 �
     ['wrong ELF class: ELFCLASS32', 'arch-mismatch'],
     ['symbol lookup error: undefined symbol: uv_foo', 'syslib-mismatch'],
     ["libc.so.6: version `GLIBC_2.38' not found", 'syslib-mismatch'],
-    ["Cannot find module 'fs-ext'", 'not-found'],
+    ["Cannot find module 'better-sqlite3'", 'not-found'],
     ['MODULE_NOT_FOUND', 'not-found'],
   ];
   for (const [text, kind] of cases) {
     assert.equal(preflight.classifyFailure({ rawMessage: text }).kind, kind, `分类错误: ${text}`);
   }
   const mk = (name, rawMessage, code = 'ERR_DLOPEN_FAILED') => preflight.describeNativeFailure([{ name, code, rawMessage }]);
-  const abi = mk('fs-ext', 'NODE_MODULE_VERSION 137 mismatch');
-  const arch = mk('fs-ext', 'invalid ELF header');
-  const syslib = mk('fs-ext', 'undefined symbol: foo');
-  const notFound = mk('fs-ext', "Cannot find module 'fs-ext'", 'MODULE_NOT_FOUND');
+  const abi = mk('better-sqlite3', 'NODE_MODULE_VERSION 137 mismatch');
+  const arch = mk('better-sqlite3', 'invalid ELF header');
+  const syslib = mk('better-sqlite3', 'undefined symbol: foo');
+  const notFound = mk('better-sqlite3', "Cannot find module 'better-sqlite3'", 'MODULE_NOT_FOUND');
   // 四类行动提示必须两两不同
   assert.equal(new Set([abi, arch, syslib, notFound]).size, 4, '四类归因行动提示必须各不相同');
   assert.match(abi, /npm rebuild/i, 'ABI 分类必须明确劝阻 npm rebuild');

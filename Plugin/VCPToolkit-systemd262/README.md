@@ -22,7 +22,8 @@ VCPToolkit-systemd262/
 ├── plugin-manifest.json   # 插件身份、工具参数与配置 schema
 ├── package.json           # Node 依赖、检查与测试命令
 ├── package-lock.json      # 固定依赖解析结果
-├── config.env            # 本人配置；交付保留
+├── config.env.example    # 脱敏配置模板（纳入版本控制）
+├── config.env            # 本机私有配置（.gitignore 忽略，不删除）
 ├── Kernel/               # 文件证据、原子写入、截断等基础能力
 ├── runtime/              # 协议、适配器、任务控制与持久化
 ├── tools/                # 文件、搜索、Shell 工具执行器
@@ -38,9 +39,9 @@ VCPToolkit-systemd262/
 
 ## 环境要求
 
-- **Node.js 24+**；运行宿主、安装原生依赖与测试须使用兼容的 Node ABI。本机已确认解释器为 `/usr/local/bin/node`（指向 `/opt/node-v24.22.3/bin/node`，Node v24.22.3 / ABI 137）；不要假定 PATH 上的 `node` 就是它。
+- **Node.js 24+**；运行宿主、安装原生依赖与测试须使用兼容的 Node ABI。用 `VCP_TOOLKIT_NODE` 指定确认过的解释器，或确保 PATH 上的 `node` 为 Node 24；`scripts/run-tests.cjs` 会自动探测 PATH（不再硬编码单机路径）。
 - 完整 Shell 后端面向 **Linux x86_64、systemd 262、cgroups v2**，需要可用的 system bus、创建/查询/停止 transient unit 的权限，以及 helper 依赖的 `libsystemd.so.0`。其他平台未作兼容承诺。
-- 必需 npm 依赖：`better-sqlite3`、`fs-ext`、`dbus-next`。原生模块必须能被宿主实际加载。
+- 必需 npm 依赖：`better-sqlite3`、`dbus-next`。`better-sqlite3` 原生模块必须能被宿主实际加载；任务独占锁由 `native/vcp-task-helper lock` 子命令承担，不依赖 fs-ext/node-gyp。
 - `native/rg` 与 `native/vcp-task-helper` 必须保留可执行权限；不能只复制 JS 文件。
 
 ## 安装与接入
@@ -51,16 +52,18 @@ VCPToolkit-systemd262/
 
 ```bash
 cd /path/to/VCPToolBox/Plugin/VCPToolkit-systemd262
-# 将此路径换成宿主确认使用的 Node 24 所在目录；本机为 /usr/local/bin。
-export PATH="/usr/local/bin:$PATH"
+# 将宿主确认使用的 Node 24 所在目录加入 PATH（或用 VCP_TOOLKIT_NODE 指定绝对路径）。
+export PATH="/path/to/node24/bin:$PATH"
 node --version
 node -p process.versions.modules
 npm ci
+# 首次部署且没有私有 config.env 时：
+cp config.env.example config.env
 ```
 
 若没有适用的预编译 npm 模块，初次安装可能需要 Python 3、make、C/C++ 编译工具链。**不要在当前正常运行目录执行 npm ci、npm rebuild 或替换 .node 文件来修复解释器不匹配**；先用正确的宿主 Node。
 
-检查 [config.env](config.env) 后按宿主运维流程重新加载插件/重启宿主；direct 插件不能仅凭 manifest 修改就假定代码已热更新。现有任务与数据迁移见交付说明。
+检查 [config.env.example](config.env.example) 并按需生成本机 `config.env`（私有文件，不纳入版本控制）后，按宿主运维流程重新加载插件/重启宿主；direct 插件不能仅凭 manifest 修改就假定代码已热更新。现有任务与数据迁移见交付说明。
 
 ## 安全验证入口
 
@@ -88,6 +91,6 @@ npm run test:contract  # 冻结的阶段一合同，指向当前源码
 
 ## 使用边界
 
-此交付保留本人高权限配置，不提供多租户沙箱安全承诺。Shell、文件写入与编辑会作用于宿主权限范围内的真实资源；工具参数与结果合同以 [plugin-manifest.json](plugin-manifest.json) 及实现为准。
+本机私有 `config.env` 保留在磁盘但不纳入版本控制，源码交付只包含脱敏模板；不提供多租户沙箱安全承诺。Shell、文件写入与编辑会作用于宿主权限范围内的真实资源；工具参数与结果合同以 [plugin-manifest.json](plugin-manifest.json) 及实现为准。
 
 `state/` 不是可随意删除的缓存。源码整理没有清空它，也没有替换已安装依赖、执行真实 systemd 压力测试或改变工具业务逻辑。

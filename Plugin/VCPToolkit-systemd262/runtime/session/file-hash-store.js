@@ -1,18 +1,17 @@
 'use strict';
 
 const path = require('node:path');
+const { resolveDefaultCwd, DEFAULT_CWD: DEFAULT_TOOLKIT_CWD } = require('../../Kernel/path-utils.js');
 
 const FULL_SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const FILE_HASH_STATE_MAX_SCOPES = 200;
 const FILE_HASH_STATE_MAX_PATHS = 500;
 const FILE_HASH_STATE_TTL_MS = 2 * 60 * 60 * 1000;
-const DEFAULT_TOOLKIT_CWD = '/opt/VCPToolBox';
-
 function normalizeToolkitPath(rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
   const trimmed = rawPath.trim();
   if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
-  const baseDir = (process.env.VCP_TOOLKIT_CWD && process.env.VCP_TOOLKIT_CWD.trim()) || DEFAULT_TOOLKIT_CWD;
+  const baseDir = resolveDefaultCwd();
   return path.resolve(baseDir, trimmed);
 }
 

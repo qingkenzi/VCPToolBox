@@ -4,12 +4,12 @@
 
 ## 解释器纪律
 
-测试统一经过 `scripts/run-tests.cjs`。它先在当前解释器探测 `fs-ext` 与 `better-sqlite3` 的真实可用性；不可用时尝试 `VCP_TOOLKIT_NODE` 指定的解释器（默认 `/usr/local/bin/node`），不重编译原生模块。
+测试统一经过 `scripts/run-tests.cjs`。它先在当前解释器探测 `better-sqlite3` 的真实可用性（实际打开 `:memory:` 并查询）；不可用时按 `VCP_TOOLKIT_NODE` → PATH 上第一个 Node 24 → 当前解释器的顺序选择解释器，不重编译原生模块，也不再硬编码 `/usr/local/bin/node`。
 
 运行器的通过分支依赖原生探测，不负责强制校验 Node 主版本；调用前仍须确认宿主要求的 Node 24+。本机 PATH 中的 Node 22 与宿主 Node 24 不同，不能凭 `node` 名称判断。
 
 ```bash
-export PATH="/usr/local/bin:$PATH"  # 本机已确认的 Node 24 路径；其他环境先核实
+export PATH="/path/to/node24/bin:$PATH"  # 换成宿主确认的 Node 24 目录
 node --version
 node -p process.versions.modules
 ```
@@ -54,7 +54,7 @@ env -u R10 -u R10_SOURCE_DIR -u R10_ROOT \
 - LSP 在某些服务上只推送错误，零诊断可能是 inconclusive；本交付以显式语法检查和实际测试结果为证据，不据此宣称类型全绿。
 - 整理前常规基线：**273 项通过，0 失败**。历史交付日志位置见 [交付记录](DELIVERY.md)。
 - **2026-11-28 实测复核**（Node `v24.22.3` / ABI 137，`/usr/local/bin/node -> /opt/node-v24.22.3/bin/node`）：
-  - `npm run check`：通过（含 manifest `configSchema` 与 `config.env` 对齐校验、native 哈希与语法检查）。
+  - `npm run check`：通过（含 manifest `configSchema` 与 `config.env.example`（及存在时的私有 `config.env`）对齐校验、native 哈希与语法检查）。
   - `npm test`：**273 项通过，0 失败，0 跳过**（不含 L4 平台门禁套件）。
   - `npm run test:contract`：**14 项通过，0 失败，0 跳过**。
 - **2026-11-29 实测复核**（Node `v24.22.3` / ABI 137，审计修复闭环）：
@@ -71,4 +71,9 @@ env -u R10 -u R10_SOURCE_DIR -u R10_ROOT \
   - `npm test`：**291 项通过，0 失败，0 跳过**（含 `tests/readfile-batch-elastic.test.cjs` 4 项 `ReadFile(paths)` 批量读回归；已移除弹性尾吸收特例、`VCPToolkitMapEnabled` 符号地图分支与 `taskController.legacyShell` 过渡路径）。
   - `npm run test:contract`：**14 项通过，0 失败，0 跳过**。
   - 宿主侧回归：`tests/toolkit262ContentForAI.test.js`、`tests/continueReceipt.test.js`、`tests/contextBudget.test.js`、`tests/toolResultBatch.test.js`、`tests/jevToolLoop.test.js`、`tests/dynamicFoldFallback.test.js`，共 **85 / 85 通过**（含 `x-vcp-session-id` 隔离、`unpinned` 失锁标记、`WriteFile(files)` 语义隔离、`ShellKill` 去 `CANCELLED` 误报、分页去 `task.complete` 对撞与 `NOT_FOUND` 恢复指引）。
+- **2026-12-06 实测复核**（Node `v24.22.3` / ABI 137，P0 fs-ext 移除与 native lock、P1 路径解耦、P1/P2 配置模板与 configSchema 齐平）：
+  - `npm run check`：通过（26 项必备文件、元数据/配置键/native 哈希/文档链接及 113 个 JS/CJS + 5 个 JSON 语法全绿）。
+  - `npm test`：**340 项通过，0 失败，0 跳过**（含 `tests/task-lock-native.test.cjs` 5 项 native 锁回归、`tests/config-assembly-passthrough.test.cjs` 2 项配置贯通、`tests/path-decoupling.test.cjs` 2 项路径解耦、`tests/toolkit-debt-cleanup.test.cjs` 5 项技术债静态护栏）。
+  - `npm run test:contract`：**14 项通过，0 失败，0 跳过**。
+  - `/tmp` 冷安装（排除 `node_modules/`、`state/`、私有 `config.env`，隔离 npm cache）：`npm install` 成功（54 packages），随后 `npm run check` / `npm test` / `npm run test:contract` 全部通过；`usocket@0.3.0` 作为 dbus-next 的 optional 依赖未安装，不影响安装与运行。
 - **宿主侧联动回归**：与上游 PR `#660` 对应的宿主错误回执穿透单测位于宿主仓库 `tests/toolExecutorErrorResult.test.js`（另配套验证 `tests/approvalFeedbackPassthrough.test.js`、`tests/continueReceipt.test.js`、`tests/toolkit262ContentForAI.test.js`、`tests/toolBatchUpstreamProjection.test.js`、`tests/nativeToolLoop.test.js`）。

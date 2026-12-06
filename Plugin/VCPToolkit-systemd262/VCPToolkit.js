@@ -50,7 +50,7 @@ let shutdownPromise = null;  // 共享关闭过程（并发 shutdown 等同一�
 let taskController = null;   // C 批组合：config.taskController.enabled===true 才创建；默认 null（旧路径不变，待主审放行）
 
 // ── Shell 能力门（确定性降级）──
-// 背景：fs-ext / better-sqlite3 是绑定 Node ABI 的原生模块。宿主用另一个解释器拉起
+// 背景：better-sqlite3 是绑定 Node ABI 的原生模块。宿主用另一个解释器拉起
 // 插件时 dlopen 会失败（实测：systemd Node24/ABI137 vs PATH node22/ABI127）。
 // 该失败此前经 services.initialize 传播为全局 initState='failed' → processToolCall
 // 对**所有**工具（含不需要任何原生依赖的 ReadFile/Search）都返回 initFailureResult，
@@ -319,14 +319,15 @@ function createConfiguredTaskController(config) {
   const { createTaskController } = require(path.join(PLUGIN_DIR, 'runtime', 'tasks', 'controller.js'));
   // 回执目录的创建从构造阶段移入 Shell 服务 initialize 阶段：构造保持无物理副作用
   // （dataDir 由 store 在 open 时自建 0700）。
-  const store = createTaskStore({ dataDir, installId: policy.installId });
+  // helperPath 同时供 store 的常驻 lock 子进程与 receipt/journal 使用，避免锁与收据
+  // 落在两个不同二进制上（配置自定义 helperPath 时尤为重要）。
+  const store = createTaskStore({ dataDir, installId: policy.installId, helperPath: policy.helperPath });
   const client = createDbusSystemdClient(); // 构造不连；connect 在 controller.initialize
   // cursorSecret 必须**同时**注入 reader（解码）与 controller（policy，铸造）。
   // 原实现只给 reader：一旦配置了 secret，controller 仍用默认 secret 铸锚点，
   // reader 用注入 secret 解 —— 必然 INVALID_CURSOR，导致续读永远重头（n 爆炸）。
-  const helperLimit = Number.isSafeInteger(policy.readMaxRecords) && policy.readMaxRecords > 0
-    ? Math.min(1024, Math.max(256, policy.readMaxRecords + 1))
-    : 256;
+  // 默认拉满 C helper 上限 1024 条/批，减少 256 批截断触发 remainingLowerBound 局部余量。
+  const helperLimit = 1024;
   const reader = createJournalReader({
     backend: createHelperBackend({ helperPath: policy.helperPath, limit: helperLimit, timeoutMs: 15000 }),
     ...(cursorSecret ? { cursorSecret } : {}),
@@ -382,9 +383,9 @@ function ensureInitialized(config) {
     // ── 确定性预检（P0）：先判原生能力，再决定 Shell 后端门态 ──
     // 注意：预检**不**进入全局 failed，而是关闭 Shell 门，让其余四工具照常服务
     // （下沉物理细节，上浮场景感知）。
-    // 探测**完整原生闭包**：新后端不仅有 fs-ext（独占锁），还有 better-sqlite3
-    // （store worker 的 SQLite 引擎）——二者都是绑定 Node ABI 的 .node。只探 fs-ext 会出现
-    // “fs-ext OK、sqlite 坏”时门误开、runtime READY、Shell 每次调用才报错的半残态。
+    // 探测**完整原生闭包**：新后端只剩 better-sqlite3（store worker 的 SQLite 引擎）
+    // 这一颗绑定 Node ABI 的 .node；独占锁已改由 native helper 的 lock 子命令承担，
+    // 不再引入 fs-ext/node-gyp 冷安装依赖。
     // 归因分类（本次修复）：不再用 describeFailures 拼“依赖加载失败”一句话——
     // 那会把“解释器/ABI 不匹配”误报成“依赖坏了”，诱导运维在本机跑 `npm rebuild`，
     // 而本机若不在构建该二进制的 Node 下执行，rebuild 反而会覆写正确的二进制、破坏宿主。
@@ -392,7 +393,7 @@ function ensureInitialized(config) {
     const { preflightNative, describeNativeFailure } = require(path.join(PLUGIN_DIR, 'Kernel', 'native-preflight.js'));
     let pre = { ok: false, failures: [{ name: 'preflight', code: 'PROBE_FAILED', rawMessage: 'native preflight threw' }] };
     try {
-      pre = preflightNative(['fs-ext', 'better-sqlite3']);
+      pre = preflightNative(['better-sqlite3']);
     } catch (probeErr) {
       // 预检自身异常也不得把整个插件拖入 failed：视作 Shell 能力不可用。
       pre = {
@@ -595,7 +596,7 @@ function shutdown() {
     sessionState.reset();
     // E-10：清理本插件目录内 JS/CJS 子模块的 require 缓存（显式跳过 node_modules 与 .node 原生扩展）。
     // 宿主热重载「shutdown → require → initialize」时不仅入口归零，子模块变更也能同步生效，
-    // 同时避免重复加载 better-sqlite3 / fs-ext 等原生二进制触发异常。
+    // 同时避免重复加载 better-sqlite3 等原生二进制触发异常。
     // closed 的单向语义不变：本实例引用仍拒绝一切调用，只是不再充当后代的缓存来源。
     const sep = require('node:path').sep;
     const pluginPrefix = __dirname.endsWith(sep) ? __dirname : `${__dirname}${sep}`;

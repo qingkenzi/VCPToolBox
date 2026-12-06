@@ -372,7 +372,16 @@ function createJournalReader(options) {
       nextCursor,
       complete: atEndNoPartial,
       partialReason: partial,
-      ...(partial === 'limit' ? { remainingLines, remainingBytes } : {}),
+      // 余量下界（262opt-8）：本批后端只回读到 endOfLog=false 的批次边界时，批次外可能还有
+      // 未读记录，remainingLines/remainingBytes 只是下界而非精确值 → 显式标记，禁止上层当
+      // 精确余量做“还差 N 行”的推断；endOfLog=true 时余量精确，省略该标记。
+      ...(partial === 'limit'
+        ? {
+            remainingLines,
+            remainingBytes,
+            ...(out.endOfLog === false ? { remainingLowerBound: true } : {}),
+          }
+        : {}),
       encodingState: records.length ? records[records.length - 1].encoding : 'none',
       nextJournalCursor: out.nextJournalCursor,
     };

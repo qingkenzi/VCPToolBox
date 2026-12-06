@@ -8,9 +8,9 @@
 |---|---|---|
 | `rg` | Search 的 ripgrep 执行器 | Linux x86_64；自报 `ripgrep 15.2.0 (rev e89fff89ac)`，PCRE2 功能开启 |
 | `rg.sha256` | Search 使用的固定摘要侧车 | 随原二进制保留，文件名为 `rg` |
-| `vcp-task-helper` | systemd 任务收据与日志相关 helper | Linux x86_64 ELF（`0700`），动态依赖 `libsystemd.so.0`，由 `task-helper.c` 隔离编译验证上线 |
+| `vcp-task-helper` | systemd 任务收据、日志与独占锁 helper | Linux x86_64 ELF（`0700`），动态依赖 `libsystemd.so.0`，由 `task-helper.c` 隔离编译验证上线；子命令 `receipt` / `journal` / `lock` |
 | `vcp-task-helper.sha256` | helper 完整性指纹侧车 | 与正式 `vcp-task-helper` 同步更新；用于交付检查，不改变运行期协议 |
-| `task-helper.c` | helper C 源码（`receipt` / `journal`） | 2026-12-04 自 `source-candidates/helper-v2/` 验证转正，含 D-⑤ `sd_journal_set_data_threshold(j, 0)` 补丁 |
+| `task-helper.c` | helper C 源码（`receipt` / `journal` / `lock`） | 2026-12-06 新增 `lock --path <abs>` 常驻 flock 子命令，替代 fs-ext；含 D-⑤ `sd_journal_set_data_threshold(j, 0)` 补丁 |
 | `build-helper.cjs` | helper 隔离构建脚本 | 调用 `gcc` 编译至隔离目录并登记源码/脚本/产物 SHA-256 与库版本 |
 | `helper-build.json` | 正式 helper 构建溯源记录 | 登记 `source_sha256`、`build_script_sha256`、`binary_sha256`、`gcc`/`libsystemd`/`systemd` 版本与 `ldd` |
 
@@ -29,7 +29,7 @@ ldd vcp-task-helper
 
 ## helper 源码与隔离重建
 
-2026-12-04 已将 `native/source-candidates/helper-v2/` 中的 `task-helper.c` 与升级后的 `build-helper.cjs`（补齐 `source_sha256` / `build_script_sha256` 登记）转正至 `native/`，在隔离目录重编并通过新旧 A/B 行为对照（`receipt` / `journal`）及 `tests/platform/shell-result-live.test.cjs` 5/5 真实 `systemd` 生命周期回归后，原子替换上线（含 D-⑤ `sd_journal_set_data_threshold(j, 0)` 补丁，SHA-256 `527b53ba3b7c08b22e3db5caaf292c610ebb027bb6634595002bb3b177eeb055`）。原 `source-candidates/helper-v2/` 保留作历史溯源归档。
+2026-12-06 为 P0 技术债收口新增 `lock` 子命令：`O_NOFOLLOW` 打开锁文件、非阻塞 `flock(LOCK_EX|LOCK_NB)`，成功后输出 `LOCKED` 并等待 stdin EOF 或 SIGTERM；任务存储不再依赖 fs-ext。`task-helper.c` 与 `build-helper.cjs` 已在隔离目录重编，登记 `receipt` / `journal` / `lock` 三个子命令并同步正式二进制、SHA-256 与 `helper-build.json`（当前 SHA-256 `24593c382e1adebfdd41d6ba1b857cdc01cff581bc5a84426ebb994c764242c0`）。原 `source-candidates/helper-v2/` 保留作历史溯源归档。
 
 重建与替换纪律：
 

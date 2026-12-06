@@ -33,14 +33,15 @@ const DEFAULT_QUEUE_LIMIT = 256;
  * 创建任务存储门面。
  *
  * 所有权与线程分工（§2.1，含 A 批平台调整）：
- *  - 主线程（本模块）持有 flock(EX) 独占锁：锁的获取先于任何对账/启动/清理；
- *    拿不到锁即拒绝初始化。
- *  - worker 线程只承担 SQLite 同步 I/O，不调用 flock
- *    （原因见 runtime/tasks/lock.js 顶部说明与 evidence/A01_PLATFORM_FLOCK.md）。
+ *  - 主线程（本模块）通过 native/vcp-task-helper 的常驻 lock 子进程持有 flock(EX)
+ *    独占锁：锁的获取先于任何对账/启动/清理；拿不到锁即拒绝初始化。
+ *  - worker 线程只承担 SQLite 同步 I/O，不参与锁（原因与管道 EOF 释锁机制见
+ *    runtime/tasks/lock.js 顶部说明）。
  *
  * @param {object} options
  * @param {string} options.dataDir        私有数据目录（0700）
  * @param {string} options.installId      安装实例 ID（首次建立后持久）
+ * @param {string} [options.helperPath]   native helper 绝对路径（锁子命令；缺省用随包 helper）
  * @param {number} [options.busyTimeoutMs] SQLite busy_timeout
  * @param {number} [options.queueLimit]   worker 待处理消息上限
  * @param {object} [options.workerOptions] 透传给 worker_threads.Worker（测试用）
@@ -180,7 +181,7 @@ function createTaskStore(options = {}) {
     opening = (async () => {
       // 锁在任何对账/启动/清理前获得；拿不到即拒绝初始化（不等待、不抢占）
       if (!lockHandle) {
-        lockHandle = acquireExclusiveLock(dataDir);
+        lockHandle = await acquireExclusiveLock(dataDir, { helperPath: options.helperPath });
       }
       try {
         const res = await call('open', { dataDir, installId, busyTimeoutMs: options.busyTimeoutMs });
@@ -188,7 +189,7 @@ function createTaskStore(options = {}) {
         return res;
       } catch (err) {
         // 打开失败：释放锁与 worker，保持进程可继续（Shell 能力禁用由上层处理）
-        releaseLock();
+        await releaseLock();
         await terminateWorker();
         throw err;
       }
@@ -196,10 +197,11 @@ function createTaskStore(options = {}) {
     return opening;
   }
 
-  function releaseLock() {
-    if (!lockHandle) return;
-    try { lockHandle.release(); } catch { /* ignore */ }
+  async function releaseLock() {
+    const handle = lockHandle;
+    if (!handle) return;
     lockHandle = null;
+    try { await handle.release(); } catch { /* ignore */ }
   }
 
   async function terminateWorker() {
@@ -261,7 +263,7 @@ function createTaskStore(options = {}) {
           try { await w.terminate(); } catch { /* ignore */ }
         }
         // 锁最后释放：进程退出时内核亦会释放（不依赖显式调用）
-        releaseLock();
+        await releaseLock();
         return res;
       })();
       return closing;

@@ -83,9 +83,15 @@ function createResultBuilder({
   const emptyTimeoutStreak = new Map();
   const warnedMissingProps = new Set();
 
-  function awaitArgs(handle, cursor, timeoutS = defaultAwaitTimeoutS) {
+  function awaitArgs(handle, cursor, timeoutS = defaultAwaitTimeoutS, opts = null) {
     const args = { handle, timeout: timeoutS };
     if (cursor) args.cursor = cursor;
+    if (opts && opts.quiet === true) {
+      args.quiet = true;
+      if (Number.isSafeInteger(opts.tailLines) && opts.tailLines > 0) {
+        args.tail = opts.tailLines;
+      }
+    }
     return args;
   }
 
@@ -163,28 +169,36 @@ function createResultBuilder({
     return result;
   }
 
-  async function finalizeResult({ row, requestCursor, tailLines = null, partialReason, extraData = {}, hint = '', budget = null }) {
+  async function finalizeResult({ row, requestCursor, tailLines = null, quiet = false, partialReason, extraData = {}, hint = '', budget = null }) {
+    const isQuietPending = quiet === true && !isTerminalFinal(row.state);
     let win;
-    try {
-      const doRead = () => readOutputWindow(row, requestCursor, tailLines);
-      if (budget && budget.remainingMs() <= 0) {
+    if (isQuietPending) {
+      win = {
+        output: '', cursor: null, limited: false, complete: false,
+        headSkipped: false, encoding: 'none', records: 0, invocationPending: false,
+      };
+    } else {
+      try {
+        const doRead = () => readOutputWindow(row, requestCursor, tailLines);
+        if (budget && budget.remainingMs() <= 0) {
+          win = {
+            output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
+            limited: false, complete: false, encoding: 'unavailable', records: 0, invocationPending: true, readError: 'TIMEOUT',
+          };
+        } else if (budget) {
+          win = await budget.waitRead(doRead);
+        } else {
+          win = await doRead();
+        }
+      } catch (e) {
+        if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
         win = {
           output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
-          limited: false, complete: false, encoding: 'unavailable', records: 0, invocationPending: true, readError: 'TIMEOUT',
+          limited: false,
+          encoding: 'unavailable', records: 0, invocationPending: true, readError: e.code || 'LOG_UNAVAILABLE',
+          cancelled: e.code === 'ABORTED',
         };
-      } else if (budget) {
-        win = await budget.waitRead(doRead);
-      } else {
-        win = await doRead();
       }
-    } catch (e) {
-      if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
-      win = {
-        output: '', cursor: computeAnchor(row, requestCursor, { records: [], nextCursor: null }),
-        limited: false,
-        encoding: 'unavailable', records: 0, invocationPending: true, readError: e.code || 'LOG_UNAVAILABLE',
-        cancelled: e.code === 'ABORTED',
-      };
     }
     // journald stdout 转发竞态兜底：任务已终结且零记录时，短暂等待后重读一次
     if (
@@ -221,10 +235,14 @@ function createResultBuilder({
       const reason = readFailed ? PARTIAL_REASON.UNKNOWN : (terminal ? PARTIAL_REASON.LIMIT : (partialReason || PARTIAL_REASON.UNKNOWN));
       let nextTimeoutS = defaultAwaitTimeoutS;
       let heartbeatExtra = null;
-      if (!terminal && !readFailed && reason === PARTIAL_REASON.TIMEOUT && win.records === 0) {
-        const streak = (emptyTimeoutStreak.get(row.handle) || 0) + 1;
-        emptyTimeoutStreak.set(row.handle, streak);
-        nextTimeoutS = Math.min(maxAwaitTimeoutS, defaultAwaitTimeoutS * Math.min(streak + 1, 3));
+      if (!terminal && !readFailed && (isQuietPending || (reason === PARTIAL_REASON.TIMEOUT && win.records === 0))) {
+        if (isQuietPending) {
+          nextTimeoutS = maxAwaitTimeoutS;
+        } else {
+          const streak = (emptyTimeoutStreak.get(row.handle) || 0) + 1;
+          emptyTimeoutStreak.set(row.handle, streak);
+          nextTimeoutS = Math.min(maxAwaitTimeoutS, defaultAwaitTimeoutS * Math.min(streak + 1, 3));
+        }
         const elapsedSec = Number.isFinite(row.created_at) ? Math.max(0, Math.floor((now() - row.created_at) / 1000)) : null;
         const cpuMs = await cgroupCpuMs(row);
         heartbeatExtra = {
@@ -262,9 +280,11 @@ function createResultBuilder({
         nextAction = buildNextAction({
           kind: 'await',
           tool: 'ShellAwait',
-          args: awaitArgs(row.handle, win.cursor, nextTimeoutS),
+          args: awaitArgs(row.handle, win.cursor, nextTimeoutS, { quiet: isQuietPending, tailLines }),
           resubmitAllowed: false,
-          hint: hint || '不要重跑命令：凭 nextAction.args 续查。',
+          hint: hint || (isQuietPending
+            ? '任务运行中（静默等终态）：凭 nextAction.args 继续静默等待。'
+            : '不要重跑命令：凭 nextAction.args 续查。'),
         });
       }
       const data = buildPendingData({
@@ -276,6 +296,7 @@ function createResultBuilder({
           records: win.records,
           ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && Number.isInteger(win.remainingLines) ? { remainingLines: win.remainingLines } : {}),
           ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && Number.isInteger(win.remainingBytes) ? { remainingBytes: win.remainingBytes } : {}),
+          ...(reason === PARTIAL_REASON.LIMIT && !tailTerminalEof && win.remainingLowerBound === true ? { remainingLowerBound: true } : {}),
           ...(heartbeatExtra || {}),
           ...exitFactsFor(row),
           ...extraData,

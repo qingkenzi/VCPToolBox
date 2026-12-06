@@ -274,6 +274,7 @@ const AGENT_DATA_KEYS = new Set([
   // - existingHandle / existingState：CONFLICT 撞键时原任务摘要，辅助决策对账还是换新键。
   'remainingLines',
   'remainingBytes',
+  'remainingLowerBound',
   'elapsedSec',
   'cpuMs',
   'existingHandle',

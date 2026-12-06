@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * native/task-helper.c
- * 短命助手程序（手册 §2.1 / §7 / §10；sd-journal 基线 §2.1）。
+ * 任务助手程序（手册 §2.1 / §7 / §10；sd-journal 基线 §2.1）。
  *
- * 合同：**一个 C 二进制，两个固定子命令** `receipt` / `journal`（手册 §10）。
- * 本文件当前交付 `receipt`；`journal` 尚未实现（见 phase2 段，退出码 70，绝不冒充可用）。
+ * 合同：**一个 C 二进制，三个固定子命令** `receipt` / `journal` / `lock`（手册 §10）。
+ * `receipt` 与 `journal` 已交付；`lock` 为任务存储提供常驻 flock 持锁进程。
  *
- * 定位（手册 §7）：短命进程，不是 daemon，不连 SQLite、不运行 shell、不读取命令输出。
+ * 定位（手册 §7）：receipt/journal 为短命进程；lock 为常驻持锁进程（stdin EOF/SIGTERM 退出）。
+ * 三者都不是 daemon，不连 SQLite、不运行 shell、不读取命令输出。
  * 只接受固定子命令 + 已验证身份字段；拒绝路径分隔符、`..`、过长字段与未知字段。
  *
  * ── receipt 子命令 ─────────────────────────────────────────────────────────
@@ -53,6 +54,17 @@
  * 上限：默认 64 条；单条 MESSAGE >1MiB 或输出总量 >2MiB → 显式失败（退出 3），不截断冒充读尽。
  *   单条上限判定前已置 sd_journal_set_data_threshold(j, 0)（D-⑤，2026-10-01），
  *   保证 dlen 为完整取值、判定真实成立。
+ *
+ * ── lock 子命令 ──────────────────────────────────────────────────────────
+ * 用法：
+ *   task-helper lock --path <abs-lock-path>
+ * 语义（P0：替代 fs-ext，避免 node-gyp 冷安装依赖）：
+ *   - O_RDWR|O_CREAT|O_NOFOLLOW 打开锁文件（0600）；符号链接一律拒绝。
+ *   - 非阻塞 flock(fd, LOCK_EX | LOCK_NB)：拿不到立即退出，绝不等待/抢占。
+ *   - 成功：stdout 输出一行 `LOCKED\n` 并 flush；随后阻塞等待 stdin EOF 或 SIGTERM。
+ *   - 调用方保持 stdin 管道写端打开；主进程异常退出时管道关闭 → 本进程读到 EOF 后退出，
+ *     内核自动释放 flock（不依赖 PID 猜测、不删除锁文件）。
+ * 退出码：0=正常释锁退出；2=参数错误；3=打开/加锁/输出失败；75=锁已被占用（EX_TEMPFAIL）。
  */
 
 #define _GNU_SOURCE
@@ -60,12 +72,15 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -90,6 +105,8 @@
 #define RC_ARG          2
 #define RC_WRITE        3
 #define RC_CONFLICT     4
+/* lock 子命令：锁已被其他进程持有（EX_TEMPFAIL；与参数/IO 错误区分）。 */
+#define RC_LOCKED       75
 
 /* ───────────────────────── 诊断输出 ───────────────────────── */
 
@@ -1475,6 +1492,154 @@ static int run_journal(int argc, char **argv)
         return 0;
 }
 
+/* ───────────────────────── lock 子命令 ───────────────────────── */
+
+static volatile sig_atomic_t lock_stop = 0;
+
+static void lock_signal_handler(int sig)
+{
+        (void)sig;
+        lock_stop = 1;
+}
+
+/** 解析 lock 参数：只接受一个绝对 --path，拒绝未知/重复/相对/含 `..` 的路径。 */
+static int parse_lock_args(int argc, char **argv, const char **path_out)
+{
+        const char *path = NULL;
+        int i;
+
+        for (i = 0; i < argc; i += 2) {
+                if (argv[i][0] != '-' || argv[i][1] != '-') {
+                        warnx("lock: expected --path");
+                        return RC_ARG;
+                }
+                if (i + 1 >= argc) {
+                        warnx("lock: missing value for %s", argv[i]);
+                        return RC_ARG;
+                }
+                if (strcmp(argv[i] + 2, "path") != 0) {
+                        warnx("lock: unknown option: %s", argv[i]);
+                        return RC_ARG;
+                }
+                if (path != NULL) {
+                        warnx("lock: duplicate --path");
+                        return RC_ARG;
+                }
+                path = argv[i + 1];
+        }
+        if (argc % 2 != 0) {
+                warnx("lock: options must be --key value pairs");
+                return RC_ARG;
+        }
+        if (path == NULL || path[0] == '\0') {
+                warnx("lock: missing --path");
+                return RC_ARG;
+        }
+        if (path[0] != '/') {
+                warnx("lock: --path must be absolute");
+                return RC_ARG;
+        }
+        if (strlen(path) > RECEIPT_MAX_PATH) {
+                warnx("lock: --path too long");
+                return RC_ARG;
+        }
+        if (strstr(path, "/../") != NULL ||
+            (strlen(path) >= 3 && strcmp(path + strlen(path) - 3, "/..") == 0)) {
+                warnx("lock: --path must not contain '..'");
+                return RC_ARG;
+        }
+        *path_out = path;
+        return RC_OK;
+}
+
+/**
+ * 常驻持锁：成功输出 `LOCKED\n` 后阻塞到 stdin EOF 或 SIGTERM。
+ * 锁由本进程 fd 持有；进程退出（含被信号杀死）时内核自动释放，无需清理锁文件。
+ */
+static int run_lock(int argc, char **argv)
+{
+        const char *path = NULL;
+        struct sigaction sa;
+        struct pollfd pfd;
+        int fd, rc;
+
+        rc = parse_lock_args(argc, argv, &path);
+        if (rc != 0)
+                return rc;
+
+        fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+                warnx("lock: open %s failed: %s", path, strerror(errno));
+                return RC_WRITE;
+        }
+
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+                int err = errno;
+                close(fd);
+                if (err == EWOULDBLOCK || err == EAGAIN) {
+                        warnx("lock: already held: %s", path);
+                        return RC_LOCKED;
+                }
+                warnx("lock: flock %s failed: %s", path, strerror(err));
+                return RC_WRITE;
+        }
+
+        /* 握手：调用方以 stdout 首行 LOCKED 判定持锁成功。 */
+        if (fputs("LOCKED\n", stdout) == EOF || fflush(stdout) != 0) {
+                warnx("lock: failed to write LOCKED handshake: %s", strerror(errno));
+                flock(fd, LOCK_UN);
+                close(fd);
+                return RC_WRITE;
+        }
+
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = lock_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        if (sigaction(SIGTERM, &sa, NULL) != 0 || sigaction(SIGINT, &sa, NULL) != 0) {
+                warnx("lock: sigaction failed: %s", strerror(errno));
+                flock(fd, LOCK_UN);
+                close(fd);
+                return RC_WRITE;
+        }
+
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        while (!lock_stop) {
+                char buf[256];
+                ssize_t n;
+                int pr = poll(&pfd, 1, 1000);
+
+                if (pr < 0) {
+                        if (errno == EINTR)
+                                continue;
+                        warnx("lock: poll stdin failed: %s", strerror(errno));
+                        break;
+                }
+                if (pr == 0)
+                        continue;
+                if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                        n = read(STDIN_FILENO, buf, sizeof(buf));
+                        if (n == 0)
+                                break;   /* stdin EOF：调用方退出或主动 release */
+                        if (n < 0) {
+                                if (errno == EINTR || errno == EAGAIN)
+                                        continue;
+                                warnx("lock: read stdin failed: %s", strerror(errno));
+                                break;
+                        }
+                        /* 意外数据：忽略并继续读到 EOF。 */
+                }
+        }
+
+        if (flock(fd, LOCK_UN) != 0)
+                warnx("lock: unlock failed: %s", strerror(errno));
+        if (close(fd) != 0)
+                warnx("lock: close failed: %s", strerror(errno));
+        return RC_OK;
+}
+
 /* ───────────────────────── 入口 ───────────────────────── */
 
 #ifndef TASK_HELPER_NO_MAIN
@@ -1488,6 +1653,8 @@ int main(int argc, char **argv)
                 return run_receipt(argc - 2, argv + 2);
         if (strcmp(argv[1], "journal") == 0)
                 return run_journal(argc - 2, argv + 2);
+        if (strcmp(argv[1], "lock") == 0)
+                return run_lock(argc - 2, argv + 2);
         warnx("unknown subcommand");
         return RC_ARG;
 }

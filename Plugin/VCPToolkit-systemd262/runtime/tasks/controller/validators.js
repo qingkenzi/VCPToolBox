@@ -61,6 +61,9 @@ function validateHandleArg(args) {
   if (args.timeout !== undefined && !Number.isSafeInteger(args.timeout)) {
     throw errWith('INVALID_ARGUMENT', 'field "timeout" must be an integer number of seconds');
   }
+  if (args.quiet !== undefined && typeof args.quiet !== 'boolean') {
+    throw errWith('INVALID_ARGUMENT', 'field "quiet" must be a boolean');
+  }
 }
 
 function validateKillArg(args) {

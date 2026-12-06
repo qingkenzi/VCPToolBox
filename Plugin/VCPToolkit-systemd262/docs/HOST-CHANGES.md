@@ -34,7 +34,7 @@
 #### B. 会话级隐式 SHA-256 账本与冲突护栏
 * **`fileHashState` + `conflictCounter`**（单会话上限 500 路径、全局 200 会话、TTL 2h）：
   * **会话隔离键**：`resolveFileHashScopeKey` 优先使用 `options.sessionId`（来自请求头 `x-vcp-session-id`，前缀 `sess:`）；未提供时回退为 `clientIp + 首条 system 前 128 字符 + 早期真实用户消息（不足 32 字符顺延最多 3 条）` 的启发式指纹。
-  * **路径归一化**：相对路径未设 `VCP_TOOLKIT_CWD` 时兜底对齐插件默认工作目录 `/opt/VCPToolBox`。
+  * **路径归一化**：相对路径未设 `VCP_TOOLKIT_CWD` 时，由插件目录反推仓库根目录（`Plugin/<plugin-name>` 的上两级），不再硬编码宿主机绝对路径。
   * **出站自动记账**：`ReadFile`（单/批）、`Search(evidence)`（`versioned === true`）、`WriteFile`（单/批，含批量报错态已落盘的 `data.batch.completed`/`hashes`）与 `EditFile` 成功时自动写入/刷新真实 64-hex SHA-256。
   * **入站补全与防错红线**：
     * `EditFile` 省略 `expectedHash` 时自动注入账本值；未观测过的文件严格 fail-closed 返回 `HASH_STATE_MISSING`（绝不偷读磁盘）；显式传入 64-hex 时原样透传。

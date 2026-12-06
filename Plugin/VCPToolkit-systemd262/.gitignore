@@ -5,8 +5,9 @@
 *.log
 .DS_Store
 
-# 本人专用源码交付：显式保留私人配置及当前运行必需的原生分发文件。
-# helper 未附源码，不能将二进制当作可随时重建的临时产物。
-!/config.env
+# 私有配置：本机保留但不纳入版本控制；脱敏模板 config.env.example 随源码交付。
+/config.env
+
+# 运行必需的原生分发文件：保留在源码交付中（helper 已附源码与构建脚本）。
 !/native/rg
 !/native/vcp-task-helper

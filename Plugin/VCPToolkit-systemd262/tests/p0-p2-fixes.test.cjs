@@ -614,3 +614,161 @@ test('262opt-5: createTaskController 透传 policy.slice 与 policy.extraPath �
   assert.ok(env.includes('TERM=dumb'));
   assert.ok(env.some((e) => e.startsWith('PATH=/opt/custom-pass/bin')));
 });
+
+test('262opt-6: ShellAwait.quiet 校验/互斥、运行中静默等终态与终态 tail 交付', async (t) => {
+  assert.deepEqual(decodeShellAwaitArgs({ handle: 'h1', quiet: true }), { handle: 'h1', quiet: true, timeout: 90 });
+  assert.deepEqual(decodeShellAwaitArgs({ handle: 'h1', quiet: 'true', tail: '20', timeout: '45' }), { handle: 'h1', quiet: true, timeout: 45, tail: 20 });
+  assert.deepEqual(decodeShellAwaitArgs({ handle: 'h1', quiet: false }), { handle: 'h1', timeout: 30 });
+  assert.throws(() => decodeShellAwaitArgs({ handle: 'h1', quiet: true, cursor: 'c1' }), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.throws(() => decodeShellAwaitArgs({ handle: 'h1', quiet: 'yes' }), (e) => e.code === 'INVALID_ARGUMENT');
+
+  let tick = 1000;
+  let readCalls = 0;
+  const row = makeRow({ state: 'running', created_at: Date.now() - 3000 });
+  const f = makeFixture(t, {
+    initial: row,
+    monotonicNow: () => { tick += 5000; return tick; },
+    readWindow: async () => {
+      readCalls += 1;
+      return {
+        code: 'OK_END',
+        records: [
+          { journalCursor: 'jc-q1', message: Buffer.from('step-1'), encoding: 'utf8' },
+          { journalCursor: 'jc-q2', message: Buffer.from('final-ok'), encoding: 'utf8' },
+        ],
+        nextCursor: null,
+        complete: true,
+      };
+    },
+  });
+
+  // 运行中静默超时：不读日志、不吐中间碎流、保留 quiet/tail 与最大等待窗口
+  const rPending = await f.call('ShellAwait', { handle: HANDLE, quiet: true, tail: 1, timeout: 1 });
+  assert.equal(readCalls, 0);
+  assert.equal(rPending.output, '');
+  assert.equal(rPending.data.records, 0);
+  assert.equal(rPending.meta.partialReason, 'timeout');
+  assert.equal(rPending.data.nextAction.kind, 'await');
+  assert.equal(rPending.data.nextAction.args.quiet, true);
+  assert.equal(rPending.data.nextAction.args.tail, 1);
+  assert.equal(rPending.data.nextAction.args.timeout, 90);
+  assert.ok(Number.isInteger(rPending.data.elapsedSec));
+
+  // 终态后立刻读取并按 tail 交付尾部摘要（终态事实源 = reducer 落库的 exit_kind/exit_status）
+  f.row.state = 'succeeded';
+  f.row.exit_kind = 'exited';
+  f.row.exit_status = '0';
+  const rDone = await f.call('ShellAwait', { handle: HANDLE, quiet: true, tail: 1, timeout: 90 });
+  assert.equal(readCalls, 1);
+  assert.equal(rDone.output, 'final-ok');
+  assert.equal(rDone.data.records, 1);
+  assert.equal(rDone.data.exitCode, 0);
+
+  // closing 降级分支：同样不读日志、保留 quiet/tail 与 maxAwaitTimeoutS，且不泄漏裸 cursor
+  let closingReads = 0;
+  const fClosing = makeFixture(t, {
+    initial: makeRow({ state: 'running' }),
+    onInspect: (ctrl) => { ctrl.beginShutdown(); return null; },
+    readWindow: async () => { closingReads += 1; return { code: 'OK', records: [], nextCursor: null, complete: false }; },
+  });
+  const rClosing = await fClosing.call('ShellAwait', { handle: HANDLE, quiet: true, tail: 2, timeout: 5 });
+  assert.equal(closingReads, 0);
+  assert.equal(rClosing.meta.complete, false);
+  assert.equal(rClosing.data.cursor, null);
+  assert.equal(rClosing.data.nextAction.kind, 'await');
+  assert.equal(rClosing.data.nextAction.args.quiet, true);
+  assert.equal(rClosing.data.nextAction.args.tail, 2);
+  assert.equal(rClosing.data.nextAction.args.timeout, 90);
+  assert.equal(rClosing.data.nextAction.args.cursor, undefined);
+});
+
+test('262opt-7: ReadFile 批量读剩余字节不足 1024B 时停止放行并标 budget_exhausted', async (t) => {
+  const { readExecute } = require('../tools/ReadFile.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp-rfb-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f1 = path.join(dir, 'a.txt');
+  const f2 = path.join(dir, 'b.txt');
+  fs.writeFileSync(f1, 'A'.repeat(4800));
+  fs.writeFileSync(f2, 'B'.repeat(800));
+
+  const res = await readExecute({ paths: [f1, f2] }, { cwd: dir, budget: { maxBytes: 5600, maxLines: 500 } });
+  assert.equal(res.status, 'success');
+  assert.equal(res.data.files[0].status, 'success');
+  assert.equal(res.data.files[1].status, 'skipped');
+  assert.equal(res.data.files[1].reason, 'budget_exhausted');
+  assert.ok(Buffer.byteLength(res.output, 'utf8') < 6000);
+
+  // 块头/块间空行必须计入共享预算：构造「不计块头会放行、计入块头才跳过」的临界场景。
+  // 单项 output = 正文 C + "\n\n[FILE_HASH: <64hex>]"(79B)；首项块头 H = "=== [1/2] <path> (1/1 lines) ===\n"。
+  // 取 C = (5600-1024-79) - floor(H/2)：不计 H 时余量 = 1024+floor(H/2) >= 1024（会放行），
+  // 计入 H 后余量 = 1024-ceil(H/2) < 1024（必须跳过）。
+  const f3 = path.join(dir, 'c.txt');
+  const f4 = path.join(dir, 'd.txt');
+  const headerLen = Buffer.byteLength(`=== [1/2] ${f3} (1/1 lines) ===\n`, 'utf8');
+  const criticalBytes = 5600 - 1024 - 79 - Math.floor(headerLen / 2);
+  assert.ok(criticalBytes > 0 && criticalBytes + 79 + headerLen <= 5600);
+  fs.writeFileSync(f3, 'C'.repeat(criticalBytes));
+  fs.writeFileSync(f4, 'D'.repeat(600));
+  const resCritical = await readExecute({ paths: [f3, f4] }, { cwd: dir, budget: { maxBytes: 5600, maxLines: 500 } });
+  assert.equal(resCritical.data.files[0].status, 'success');
+  assert.equal(resCritical.data.files[1].status, 'skipped');
+  assert.equal(resCritical.data.files[1].reason, 'budget_exhausted');
+
+  // 多文件批量（首项吃满正文预算 + 11 项跳过）：总输出仍必须小于 6000 字节，
+  // 不因逐项追加 skipped 块而撞穿外层汇总截断线；跳过项在 data.files 中完整可查。
+  const many = [path.join(dir, 'big.txt')];
+  fs.writeFileSync(many[0], 'E'.repeat(5600));
+  for (let i = 0; i < 11; i += 1) {
+    const p = path.join(dir, `skip-${i}.txt`);
+    fs.writeFileSync(p, 'F'.repeat(100));
+    many.push(p);
+  }
+  const resMany = await readExecute({ paths: many }, { cwd: dir, budget: { maxBytes: 5600, maxLines: 500 } });
+  assert.equal(resMany.status, 'success');
+  assert.equal(resMany.data.files[0].status, 'success');
+  assert.equal(resMany.data.files.filter((f) => f.status === 'skipped').length, 11);
+  assert.ok(resMany.data.files.slice(1).every((f) => f.reason === 'budget_exhausted'));
+  assert.ok(Buffer.byteLength(resMany.output, 'utf8') < 6000);
+});
+
+test('262opt-8: journal.readWindow 在 endOfLog=false 时标记 remainingLowerBound 并透传至 DRC', async (t) => {
+  assert.equal(AGENT_DATA_KEYS.has('remainingLowerBound'), true);
+  const identity = { handle: HANDLE, installId: 'inst-p0p2', bootId: BOOT, unit: UNIT, systemdInvocationId: INVOCATION };
+  const recs = [
+    { journalCursor: 'jc-l1', message: Buffer.from('a'.repeat(30)), encoding: 'utf8' },
+    { journalCursor: 'jc-l2', message: Buffer.from('b'.repeat(20)), encoding: 'utf8' },
+  ];
+  const readerMore = createJournalReader({
+    backend: { async read() { return { records: recs, nextJournalCursor: 'jc-l3', endOfLog: false }; } },
+  });
+  const wMore = await readerMore.readWindow(identity, null, { maxRecords: 10, maxBytes: 40, maxMessageBytes: 1024 });
+  assert.equal(wMore.code, 'OK_LIMIT');
+  assert.equal(wMore.remainingLines, 1);
+  assert.equal(wMore.remainingBytes, 20);
+  assert.equal(wMore.remainingLowerBound, true);
+
+  const readerEnd = createJournalReader({
+    backend: { async read() { return { records: recs, endOfLog: true }; } },
+  });
+  const wEnd = await readerEnd.readWindow(identity, null, { maxRecords: 10, maxBytes: 40, maxMessageBytes: 1024 });
+  assert.equal(wEnd.code, 'OK_LIMIT');
+  assert.equal(wEnd.remainingLowerBound, undefined);
+
+  const f = makeFixture(t, {
+    initial: makeRow({ state: 'succeeded' }),
+    readWindow: async () => ({
+      code: 'OK_LIMIT',
+      records: [{ journalCursor: 'jc-l1', message: Buffer.from('line1'), encoding: 'utf8', cut: false }],
+      nextCursor: encodeCursor({ h: HANDLE, b: BOOT, i: INVOCATION, jc: 'jc-l2', off: 0, n: 1 }),
+      complete: false,
+      partialReason: 'limit',
+      remainingLines: 1,
+      remainingBytes: 20,
+      remainingLowerBound: true,
+    }),
+  });
+  const res = await f.call('ShellAwait', { handle: HANDLE, timeout: 1 });
+  assert.equal(res.data.remainingLines, 1);
+  assert.equal(res.data.remainingBytes, 20);
+  assert.equal(res.data.remainingLowerBound, true);
+});

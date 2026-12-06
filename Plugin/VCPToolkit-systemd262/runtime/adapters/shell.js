@@ -15,7 +15,10 @@
  * 参数合同（§9 有限等待 + §2.5 外部输入边界）：
  *  - ShellRun:  timeout 秒，缺失 30；安全整数或纯十进制整数字符串（如 "30"）；
  *               <=0 表示立即后台，>0 表示初次等待；background 严格 bool 或 "true"/"false"。
- *  - ShellAwait: handle + timeout 秒（同上），cursor 为新增可选字段。
+ *  - ShellAwait: handle + timeout 秒（同上），cursor / tail / quiet 为可选字段；
+ *               quiet 严格 bool 或 "true"/"false"（decodeStrictBool），与 cursor 严格互斥、
+ *               可与 tail 组合；quiet=true 且未显式给 timeout 时默认等待 90s（对齐
+ *               控制器 maxAwaitTimeoutS 上限），仅静默等终态、不回吐中间日志。
  *  - ShellKill:  handle。
  *  拒绝：小数、布尔/数字当字符串布尔（"1"/1/""）、空白、指数、Infinity/NaN、非安全整数；
  *  明确不做真值转换。
@@ -27,6 +30,8 @@
 
 /** ShellRun/ShellAwait 的默认等待秒数（§9）。 */
 const DEFAULT_TIMEOUT_SECONDS = 30;
+/** ShellAwait.quiet 的默认等待秒数：对齐 controller 侧 maxAwaitTimeoutS 硬上限（90s）。 */
+const DEFAULT_QUIET_TIMEOUT_SECONDS = 90;
 /** ShellAwait.tail 允许的最大尾行数。 */
 const MAX_TAIL_LINES = 500;
 
@@ -151,7 +156,13 @@ function decodeShellAwaitArgs(raw) {
   const decoded = {};
   if (hasHandle) decoded.handle = decodeHandle(raw.handle, 'ShellAwait');
   if (hasRequestId) decoded.requestId = decodeOptionalRequestId(raw.requestId, 'ShellAwait');
-  decoded.timeout = decodeTimeoutSeconds(raw.timeout, 'ShellAwait');
+  // quiet（P1 262opt-6）：严格布尔解码；缺失/显式 false 均不下发，保持旧回执形状不变。
+  const quiet = decodeStrictBool(raw.quiet, 'ShellAwait', 'quiet');
+  // 静默等终态是长等待场景：未显式给 timeout 时默认取 90s（= maxAwaitTimeoutS 上限），
+  // 显式 timeout（含 <=0 快照）一律尊重调用方，不做真值转换。
+  decoded.timeout = (quiet === true && raw.timeout === undefined)
+    ? DEFAULT_QUIET_TIMEOUT_SECONDS
+    : decodeTimeoutSeconds(raw.timeout, 'ShellAwait');
   if (raw.cursor !== undefined) {
     if (typeof raw.cursor !== 'string' || raw.cursor.length === 0) {
       throw invalid('ShellAwait: "cursor" must be a non-empty string.');
@@ -164,6 +175,13 @@ function decodeShellAwaitArgs(raw) {
       throw invalid('ShellAwait: "tail" and "cursor" are mutually exclusive.');
     }
     decoded.tail = tail;
+  }
+  if (quiet === true) {
+    // quiet 只用于「从头静默等终态」，与 cursor 续读语义冲突（tail 可组合：终态后直取尾部）。
+    if (decoded.cursor !== undefined) {
+      throw invalid('ShellAwait: "quiet" and "cursor" are mutually exclusive.');
+    }
+    decoded.quiet = true;
   }
   return decoded;
 }
@@ -226,6 +244,7 @@ function createShellAdapters(controller) {
 
 module.exports = {
   DEFAULT_TIMEOUT_SECONDS,
+  DEFAULT_QUIET_TIMEOUT_SECONDS,
   decodeShellRunArgs,
   decodeShellAwaitArgs,
   decodeShellKillArgs,

@@ -4,7 +4,7 @@
 
 ## 交付边界
 
-- 范围仅为 `Plugin/VCPToolkit-systemd262/`，本人专用，保留私人 `config.env`。
+- 范围仅为 `Plugin/VCPToolkit-systemd262/`，本人专用；私有 `config.env` 保留在磁盘但不纳入版本控制，源码交付包含脱敏模板 `config.env.example`。
 - 形式是 **JS 源码、锁文件、测试、文档、helper 源码与构建链及现有 native 二进制**（`vcp-task-helper` 已于 2026-12-04 补齐可验证源码与构建链；`rg` 仍为随包二进制）。
 - 不包含机器运行状态 `state/`、已安装依赖 `node_modules/`、交付产物目录 `dist/`。它们在原工作目录保留，没有作为垃圾删除。
 - 不改变插件入口、manifest 身份或工具业务逻辑，不重启宿主，不执行真实平台压力测试。
@@ -37,7 +37,7 @@ mkdir -p dist
 tar --transform='s,^,VCPToolkit-systemd262/,' \
   -czf dist/VCPToolkit-systemd262-0.1.0-source.tar.gz \
   .gitignore README.md VCPToolkit.js plugin-manifest.json \
-  package.json package-lock.json config.env Kernel runtime tools native queries scripts tests docs
+  package.json package-lock.json config.env.example Kernel runtime tools native queries scripts tests docs
 (cd dist && sha256sum VCPToolkit-systemd262-0.1.0-source.tar.gz \
   > VCPToolkit-systemd262-0.1.0-source.tar.gz.sha256)
 ```
@@ -47,6 +47,8 @@ tar --transform='s,^,VCPToolkit-systemd262/,' \
 ## 验证记录
 
 > 本节数字属于上一轮交付记录，不是 cleanup-001 的结果。最新整理记录、提取清单与最终验证见 [源码整理记录](CLEANUP-REPORT.md)。
+
+本轮（2026-12-06）P0/P1/P2 收口复核：`npm run check` 通过；`npm test` **340/340**；`npm run test:contract` **14/14**；`/tmp` 隔离目录冷安装后三连门禁全部通过。详见 [验证与测试](TESTING.md)。
 
 整理前基线：273 项常规测试通过，0 失败。
 
@@ -59,7 +61,7 @@ tar --transform='s,^,VCPToolkit-systemd262/,' \
 | 整理前后文件对比 | 原有 109 个文件全部保留，16 个历史文件逐字节归档；实际配置和依赖锁图不变 | `source-comparison.log` |
 | 压缩包/空目录验证 | 包成员与工作区字节比对、依赖与状态排除、解包只读检查 | `archive-check.log`、`extracted-check.log` |
 
-`test:all` 中的 273 项与常规回归重复，不能累加成额外测试；12 项平台跳过不计通过。测试使用本机已确认的 Node 24 与原有原生依赖。LSP 检查没有发现错误，仅报告测试运行器原有的两项缺失类型声明提示（fs-ext、better-sqlite3）；不为整理增加无关开发依赖。
+`test:all` 中的常规回归项与常规套件重复，不能累加成额外测试；平台跳过不计通过。测试使用宿主同版 Node 24；原生依赖只剩 `better-sqlite3`，锁由 `native/vcp-task-helper lock` 承担。
 
 ## 回退与迁移
 
@@ -70,5 +72,5 @@ tar --transform='s,^,VCPToolkit-systemd262/,' \
 ## 未覆盖事项
 
 - `rg` 上游源码、完整第三方许可/来源证明及 helper 重建纪律：[原生交付边界](../native/README.md)。
-- 本次没有在空环境重新安装依赖，也没有将源码包注册为第二个运行插件；原生依赖安装与 ABI 可用性仍需目标机确认。
+- 本次已在 `/tmp` 隔离目录（排除 `node_modules/`、`state/`，隔离 npm cache）用宿主同版 Node 完成冷安装与三连门禁验证；结果见本轮交付记录。
 - 本次没有重新验收真实 systemd 262 平台行为。相关套件保留，但未开门执行，不以跳过冒充通过。

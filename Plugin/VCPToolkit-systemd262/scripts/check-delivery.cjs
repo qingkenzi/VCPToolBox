@@ -13,7 +13,7 @@ const DOCUMENTS = [
   'docs/DELIVERY.md', 'docs/history/README.md', 'native/README.md',
 ];
 const REQUIRED = [
-  ...DOCUMENTS, '.gitignore', 'config.env', 'package.json', 'package-lock.json',
+  ...DOCUMENTS, '.gitignore', 'config.env.example', 'package.json', 'package-lock.json',
   'plugin-manifest.json', 'VCPToolkit.js', 'scripts/run-tests.cjs',
   'scripts/check-delivery.cjs', 'runtime/runtime.js', 'runtime/tasks/controller.js',
   'docs/history/RENAME-RECORD.md', 'docs/history/修正执行包/README.md',
@@ -32,6 +32,16 @@ function checkBinary(name) {
   const digest = crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex');
   assert.equal(digest, match[1], `Checksum mismatch: native/${name}`);
   fs.accessSync(binary, fs.constants.X_OK);
+}
+
+/** 校验一个 dotenv 形态配置文件的键都在 manifest.configSchema 中声明。 */
+function checkConfigKeys(name, manifest) {
+  for (const line of read(name).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const key = trimmed.split('=', 1)[0].trim();
+    assert.ok(Object.hasOwn(manifest.configSchema, key), `Undeclared config key in ${name}: ${key}`);
+  }
 }
 
 function sourceFiles(dir) {
@@ -66,13 +76,17 @@ function main() {
   assert.equal(manifest.communication.protocol, 'direct');
   console.log(`[delivery] metadata consistent (${manifest.name} ${pkg.version})`);
 
-  for (const line of read('config.env').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const key = trimmed.split('=', 1)[0].trim();
-    assert.ok(Object.hasOwn(manifest.configSchema, key), `Undeclared config key: ${key}`);
-  }
+  assert.match(read('.gitignore'), /^\/config\.env\s*$/m, 'Private config.env must be gitignored');
+  checkConfigKeys('config.env.example', manifest);
+  // 本机现网 config.env 不纳入版本控制，但仍校验其键与 manifest 对齐（存在时）。
+  if (fs.existsSync(path.join(ROOT, 'config.env'))) checkConfigKeys('config.env', manifest);
   for (const name of ['rg', 'vcp-task-helper']) checkBinary(name);
+  const helperMeta = json('native/helper-build.json');
+  assert.ok(Array.isArray(helperMeta.subcommands) && helperMeta.subcommands.includes('lock'),
+    'helper-build.json must register the lock subcommand');
+  const helperSidecar = read('native/vcp-task-helper.sha256').trim().split(/\s+/)[0];
+  assert.equal(helperMeta.binary_sha256, helperSidecar,
+    'helper-build.json binary_sha256 must match vcp-task-helper.sha256');
   console.log('[delivery] configuration keys and native checksums/executable permissions OK');
 
   // Historical records are frozen; validate the current navigation pages, not old design links.
@@ -100,7 +114,7 @@ function main() {
   }
   console.log(`[delivery] syntax OK: ${jsCount} JavaScript/CommonJS files, ${jsonCount} JSON files`);
   console.log('[delivery] PASS (source layout only; not a live platform acceptance)');
-  console.log('[delivery] Note: vcp-task-helper includes rebuild sources (native/task-helper.c, native/build-helper.cjs); rg remains bundled binary-only.');
+  console.log('[delivery] Note: vcp-task-helper includes rebuild sources (native/task-helper.c, native/build-helper.cjs) and lock/receipt/journal subcommands; rg remains bundled binary-only.');
 }
 
 try { main(); } catch (error) {

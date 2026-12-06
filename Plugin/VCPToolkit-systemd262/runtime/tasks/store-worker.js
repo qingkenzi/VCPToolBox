@@ -7,8 +7,8 @@
  * - 在 worker_threads 中运行，主事件循环绝不承受 SQLite 同步 I/O（§2.1）。
  * - better-sqlite3 + prepared statements + 短事务；WAL、synchronous=FULL、
  *   foreign_keys=ON、有限 busy_timeout（§2.1：不为性能改成 OFF/NORMAL 后仍声称同等持久性）。
- * - 单控制器所有权由主线程侧的 runtime/tasks/lock.js 持有 flock(EX)（见该文件顶部说明：
- *   fs-ext 在常驻 worker thread 中会崩溃，故锁放置在主线程）。worker 只承担 SQLite 同步 I/O。
+ * - 单控制器所有权由主线程侧的 runtime/tasks/lock.js 通过 native/vcp-task-helper lock
+ *   子进程持有 flock(EX)（见该文件顶部说明）。worker 只承担 SQLite 同步 I/O，不参与锁。
  * - 数据目录 0700、文件 0600（§5）。
  * - 本文件不加载任何工具模块（§10：SQLite+flock，不加载工具）。
  *

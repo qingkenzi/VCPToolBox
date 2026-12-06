@@ -7,10 +7,12 @@
  *   规则 7：不得 npm rebuild／替换原生二进制来「让测试变绿」。
  *
  * 做法：
- *   在**当前**解释器上探测原生依赖（fs-ext + better-sqlite3 实际查询）。
+ *   在**当前**解释器上探测 better-sqlite3（实际打开 :memory: 并查询）。
  *     - 可用 → 直接跑（已是正确解释器，零开销）；
- *     - 不可用 → 不重编译、不跳过：改以**确认过的 Node 24** 重新 exec 自身（传同一批测试参数）。
- *       若 Node 24 也不可用（或不存在），才报明确错误退出（可行动，不静默）。
+ *     - 不可用 → 不重编译、不跳过：按以下顺序选确认过的 Node 24 重新 exec 自身：
+ *         VCP_TOOLKIT_NODE > PATH 上第一个 major >= 24 的 node > 当前解释器。
+ *       若选中的解释器仍不可用（或不存在），报明确错误退出（可行动，不静默）。
+ *   脚本不再硬编码任何单机绝对路径。
  *
  * 用法：
  *   node scripts/run-tests.cjs               # 默认跑 tests 下的单测（不含 platform L4）
@@ -19,7 +21,7 @@
  *   npm test                                 # package.json 已指向本脚本
  *
  * 环境：
- *   VCP_TOOLKIT_NODE             期望 Node 24 可执行文件（缺省 /usr/local/bin/node）
+ *   VCP_TOOLKIT_NODE             期望 Node 24 可执行文件（缺省自动探测 PATH / 当前解释器）
  *   VCP_TOOLKIT_TEST_GLOB        默认测试 glob（缺省 tests 下的一层单测 + repair）
  *   VCP_TOOLKIT_TEST_CONCURRENCY 测试文件并发上限（正整数；缺省 min(4, availableParallelism)）
  *
@@ -32,16 +34,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
-const PREFERRED_NODE = process.env.VCP_TOOLKIT_NODE || '/usr/local/bin/node';
 // 默认只跑单测 + repair（L1-L3）；platform（L4）需授权单独跑。
 const DEFAULT_TARGETS = ['tests/*.test.cjs', 'tests/repair/*.test.cjs'];
 
 function firstLine(t) { const s = String(t || ''); const i = s.indexOf('\n'); return i === -1 ? s : s.slice(0, i); }
 
-/** 原生依赖在本解释器上能否真正使用（与 Kernel/native-preflight.js 同款：实际查询）。 */
+/** 原生依赖在本解释器上能否真正使用（实际打开内存库并查询）。 */
 function nativeOk() {
   try {
-    require('fs-ext');
     const Database = require('better-sqlite3');
     const db = new Database(':memory:');
     try { db.prepare('SELECT 1').get(); } finally { db.close(); }
@@ -60,6 +60,47 @@ function resolveConcurrency() {
   }
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4;
   return Math.max(1, Math.min(4, cpus));
+}
+
+/** 读取一个 node 可执行文件的 major 版本；不可执行/非 Node 返回 null。 */
+function nodeMajor(execPath) {
+  try {
+    const r = spawnSync(execPath, ['-p', 'process.versions.node'], { encoding: 'utf8', timeout: 5000 });
+    if (!r || r.status !== 0) return null;
+    const m = /^(\d+)\./.exec(String(r.stdout).trim());
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 在 PATH 中探测第一个 major >= 24 的 node（解析软链去重）。
+ * 不硬编码单机路径；找不到返回 null。
+ */
+function findNode24OnPath() {
+  const pathEnv = process.env.PATH || '';
+  const exts = process.platform === 'win32' ? ['.exe', ''] : [''];
+  const seen = new Set();
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, `node${ext}`);
+      let real;
+      try { real = fs.realpathSync(candidate); } catch { continue; }
+      if (seen.has(real)) continue;
+      seen.add(real);
+      if (nodeMajor(real) >= 24) return real;
+    }
+  }
+  return null;
+}
+
+/** 确认过的 Node 24：显式环境变量 > PATH 探测 > 当前解释器（后者仅用于给出可行动错误）。 */
+function resolvePreferredNode() {
+  const fromEnv = process.env.VCP_TOOLKIT_NODE;
+  if (fromEnv !== undefined && String(fromEnv).trim() !== '') return path.resolve(String(fromEnv).trim());
+  return findNode24OnPath() || process.execPath;
 }
 
 function runWith(execPath, targets) {
@@ -88,17 +129,19 @@ function main() {
 
   // 当前解释器不能用原生依赖：按项目规则**不重编译**，改以确认过的 Node 24 重跑。
   const curAbi = process.versions.modules;
-  if (path.resolve(process.execPath) === path.resolve(PREFERRED_NODE)) {
+  const preferred = resolvePreferredNode();
+  if (path.resolve(process.execPath) === path.resolve(preferred)) {
     console.error(
-      `[run-tests] 确认过的解释器 ${PREFERRED_NODE} 也无法加载原生依赖，停止（不重编译）。\n` +
-      `  失败: [${probe.code}] ${probe.message}`
+      `[run-tests] 当前/首选解释器 ${preferred} 无法加载原生依赖，停止（不重编译）。\n` +
+      `  失败: [${probe.code}] ${probe.message}\n` +
+      `  未在 PATH 上找到其他 Node 24；请设置 VCP_TOOLKIT_NODE 指向确认过的 Node 24。`
     );
     process.exit(1);
   }
-  if (!fs.existsSync(PREFERRED_NODE)) {
+  if (!fs.existsSync(preferred)) {
     console.error(
       `[run-tests] 当前解释器 ABI=${curAbi} 无法加载原生依赖（[${probe.code}] ${probe.message}）。\n` +
-      `  期望的 Node 24 不存在：${PREFERRED_NODE}\n` +
+      `  选中的 Node 24 不存在：${preferred}\n` +
       `  请设置 VCP_TOOLKIT_NODE 指向确认过的 Node 24（禁止 npm rebuild／替换原生二进制）。`
     );
     process.exit(1);
@@ -106,9 +149,9 @@ function main() {
 
   console.error(
     `[run-tests] 当前解释器 ABI=${curAbi}（${process.execPath}）无法加载原生依赖；` +
-    `按项目规则不重编译，改以确认过的解释器重跑：${PREFERRED_NODE}`
+    `按项目规则不重编译，改以确认过的解释器重跑：${preferred}`
   );
-  const r = runWith(PREFERRED_NODE, targets);
+  const r = runWith(preferred, targets);
   process.exit(r.status === null ? 1 : r.status);
 }
 

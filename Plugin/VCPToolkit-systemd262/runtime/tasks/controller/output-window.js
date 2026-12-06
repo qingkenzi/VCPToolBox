@@ -192,6 +192,7 @@ function createOutputWindow({ reader, readLimits, cursorSecret }) {
       records: deliveredRecords,
       ...(res.partialReason === PARTIAL_REASON.LIMIT && Number.isInteger(res.remainingLines) ? { remainingLines: res.remainingLines } : {}),
       ...(res.partialReason === PARTIAL_REASON.LIMIT && Number.isInteger(res.remainingBytes) ? { remainingBytes: res.remainingBytes } : {}),
+      ...(res.partialReason === PARTIAL_REASON.LIMIT && res.remainingLowerBound === true ? { remainingLowerBound: true } : {}),
       invocationPending: false,
     };
   }

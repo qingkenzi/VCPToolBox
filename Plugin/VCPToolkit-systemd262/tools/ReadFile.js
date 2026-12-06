@@ -24,6 +24,12 @@ const { readBytesObservation, assertTextBytes } = require('../Kernel/file-eviden
 const { decodeReadRanges } = require('../runtime/decode.js');
 
 /**
+ * 批量读的最小剩余预算（262opt-7）：剩余正文预算不足 1024B 时不再「强行放行」下一个文件，
+ * 否则 Math.max(1024, …) 会让每项都吃满 1024B，多块拼装后撞穿外层 6000 字符汇总线。
+ */
+const MIN_BATCH_REMAINING_BYTES = 1024;
+
+/**
  * 渲染符号地图正文 (人类/LLM 可读)
  * header: "# 符号地图 <file> (N 符号, parser)"; rows: "行号\t符号名\t类型" 按 line 升序
  */
@@ -394,6 +400,7 @@ async function readBatchFiles(paths, ctx = {}) {
     let failed = 0;
     let batchTruncated = false;
     let firstError = null;
+    let suppressedSkips = 0;
     const files = [];
     const hashes = {};
     const outputBlocks = [];
@@ -405,7 +412,11 @@ async function readBatchFiles(paths, ctx = {}) {
         const rawItem = paths[i];
         const item = typeof rawItem === 'string' ? { path: rawItem } : rawItem;
         const labelPath = item?.path || `index:${i}`;
-        if (usedBytes >= totalMaxBytes || usedLines >= totalMaxLines) {
+        const remBytes = totalMaxBytes - usedBytes;
+        const remLines = totalMaxLines - usedLines;
+        // 余量不足一页最小可用预算（<1024B 或 <1 行）时直接跳过：不再用 Math.max(1024, …)
+        // 强行放行，否则拼装后的多块正文会撞穿外层 6000 字符汇总截断线。
+        if (remBytes < MIN_BATCH_REMAINING_BYTES || remLines < 1) {
             batchTruncated = true;
             files.push({
                 path: labelPath,
@@ -413,11 +424,18 @@ async function readBatchFiles(paths, ctx = {}) {
                 status: 'skipped',
                 reason: 'budget_exhausted',
             });
-            outputBlocks.push(`=== [${i + 1}/${paths.length}] ${labelPath} [SKIPPED: budget_exhausted] ===`);
+            // 跳过标记本身也占正文：只为「装得下」的项写块，余下的压缩成一条汇总，
+            // 保证多文件批量不会因 N 条 skipped 块把总输出顶穿 6000 字符汇总线。
+            const skippedBlock = `=== [${i + 1}/${paths.length}] ${labelPath} [SKIPPED: budget_exhausted] ===`;
+            const skippedBytes = Buffer.byteLength(skippedBlock, 'utf-8') + (outputBlocks.length > 0 ? 2 : 0);
+            if (usedBytes + skippedBytes <= totalMaxBytes) {
+                outputBlocks.push(skippedBlock);
+                usedBytes += skippedBytes;
+            } else {
+                suppressedSkips += 1;
+            }
             continue;
         }
-        const remBytes = Math.max(1024, totalMaxBytes - usedBytes);
-        const remLines = Math.max(1, totalMaxLines - usedLines);
         let res;
         try {
             res = await readSingleFile(item, {
@@ -435,7 +453,9 @@ async function readBatchFiles(paths, ctx = {}) {
                 status: 'error',
                 error: { code, message },
             });
-            outputBlocks.push(`=== [${i + 1}/${paths.length}] ${labelPath} [ERROR: ${code}] ===\n${message}`);
+            const errBlock = `=== [${i + 1}/${paths.length}] ${labelPath} [ERROR: ${code}] ===\n${message}`;
+            usedBytes += Buffer.byteLength(errBlock, 'utf-8') + (outputBlocks.length > 0 ? 2 : 0);
+            outputBlocks.push(errBlock);
             continue;
         }
 
@@ -449,14 +469,19 @@ async function readBatchFiles(paths, ctx = {}) {
                 status: 'error',
                 error: { code: errObj.code || 'IO_ERROR', message: errObj.message || 'ReadFile item failed.' },
             });
-            outputBlocks.push(`=== [${i + 1}/${paths.length}] ${labelPath} [ERROR: ${errObj.code || 'IO_ERROR'}] ===\n${res?.output || errObj.message}`);
+            const errBlock = `=== [${i + 1}/${paths.length}] ${labelPath} [ERROR: ${errObj.code || 'IO_ERROR'}] ===\n${res?.output || errObj.message}`;
+            usedBytes += Buffer.byteLength(errBlock, 'utf-8') + (outputBlocks.length > 0 ? 2 : 0);
+            outputBlocks.push(errBlock);
             continue;
         }
 
         succeeded++;
         const targetPath = res.data.path;
         const itemOutLines = res.data.outputLines || 0;
-        usedBytes += Buffer.byteLength(res.output || '', 'utf-8');
+        // 块头与块间空行同样是最终正文的一部分：一并计入共享预算，否则预算会系统性高估余量。
+        const blockHeader = `=== [${i + 1}/${paths.length}] ${targetPath} (${itemOutLines}/${res.data.totalLines} lines) ===\n`;
+        const blockText = `${blockHeader}${res.output}`;
+        usedBytes += Buffer.byteLength(blockText, 'utf-8') + (outputBlocks.length > 0 ? 2 : 0);
         usedLines += itemOutLines;
         if (res.data.truncated) batchTruncated = true;
         if (res.data.baseHash) hashes[targetPath] = res.data.baseHash;
@@ -470,7 +495,16 @@ async function readBatchFiles(paths, ctx = {}) {
             baseHash: res.data.baseHash,
             ...(res.data.nextAction ? { nextAction: res.data.nextAction } : {}),
         });
-        outputBlocks.push(`=== [${i + 1}/${paths.length}] ${targetPath} (${itemOutLines}/${res.data.totalLines} lines) ===\n${res.output}`);
+        outputBlocks.push(blockText);
+    }
+
+    if (suppressedSkips > 0) {
+        const summary = `=== [${suppressedSkips} more item(s) skipped: budget_exhausted] ===`;
+        const summaryBytes = Buffer.byteLength(summary, 'utf-8') + (outputBlocks.length > 0 ? 2 : 0);
+        if (usedBytes + summaryBytes <= totalMaxBytes) {
+            outputBlocks.push(summary);
+            usedBytes += summaryBytes;
+        }
     }
 
     const data = {

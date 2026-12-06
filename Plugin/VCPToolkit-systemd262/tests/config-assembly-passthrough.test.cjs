@@ -26,7 +26,11 @@ const COVERED_TC_KEYS = Object.freeze([
   'taskController.helperReceiptDir',
   'taskController.unitPrefix',
   'taskController.memoryMaxBytes',
+  'taskController.memorySwapMaxBytes',
   'taskController.cpuPercent',
+  'taskController.tasksMax',
+  'taskController.stopGraceMs',
+  'taskController.runtimeLimitMs',
   'taskController.slice',
   'taskController.extraPath',
   'taskController.retentionDays',
@@ -208,7 +212,11 @@ test('Wave 4: VCPToolkit.js -> controller.js -> spec.js 全量配置键贯通实
     'taskController.helperReceiptDir': receiptDir,
     'taskController.unitPrefix': 'vcp-asm-',
     'taskController.memoryMaxBytes': '536870912',
+    'taskController.memorySwapMaxBytes': '268435456',
     'taskController.cpuPercent': '150',
+    'taskController.tasksMax': '128',
+    'taskController.stopGraceMs': '7000',
+    'taskController.runtimeLimitMs': '1800000',
     'taskController.slice': 'vcp-asm-test.slice',
     'taskController.extraPath': '/opt/asm-custom/bin',
     'taskController.retentionDays': '14',
@@ -219,7 +227,7 @@ test('Wave 4: VCPToolkit.js -> controller.js -> spec.js 全量配置键贯通实
   assert.ok(ctrl, 'enabled=true must return a configured controller');
 
   // 1. 核对装配层对 store / helper / reader / controller policy 的注入
-  assert.deepEqual(captured.storeOpts, { dataDir, installId: 'inst-asm-01' });
+  assert.deepEqual(captured.storeOpts, { dataDir, installId: 'inst-asm-01', helperPath });
   assert.equal(captured.helperBackendOpts.helperPath, helperPath);
   assert.equal(captured.readerOpts.cursorSecret, testSecret);
   assert.equal(captured.controllerOpts.policy.cursorSecret, testSecret);
@@ -250,6 +258,10 @@ test('Wave 4: VCPToolkit.js -> controller.js -> spec.js 全量配置键贯通实
   };
 
   assert.equal(Number(propVal('MemoryMax')), 536870912);
+  assert.equal(Number(propVal('MemorySwapMax')), 268435456);
+  assert.equal(Number(propVal('TasksMax')), 128);
+  assert.equal(Number(propVal('TimeoutStopUSec')), 7000 * 1000);
+  assert.equal(Number(propVal('RuntimeMaxUSec')), 1800000 * 1000);
   assert.equal(Number(propVal('CPUQuotaPerSecUSec')), 150 * 10000);
   assert.equal(propVal('Slice'), 'vcp-asm-test.slice');
 

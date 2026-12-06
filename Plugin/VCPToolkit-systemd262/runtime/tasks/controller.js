@@ -1106,10 +1106,14 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     let handle = typeof args.handle === 'string' ? args.handle : null;
     const requestCursor = args.cursor || null;
     const tailLines = Number.isSafeInteger(args.tail) && args.tail > 0 ? args.tail : null;
+    const quiet = args.quiet === true;
     if (requestCursor && tailLines != null) {
       return toErrorResult(errWith('INVALID_ARGUMENT', 'ShellAwait: "tail" and "cursor" are mutually exclusive.'), handle);
     }
-    const timeoutS = Number.isSafeInteger(args.timeout) ? args.timeout : defaultAwaitTimeoutS;
+    if (requestCursor && quiet) {
+      return toErrorResult(errWith('INVALID_ARGUMENT', 'ShellAwait: "quiet" and "cursor" are mutually exclusive.'), handle);
+    }
+    const timeoutS = Number.isSafeInteger(args.timeout) ? args.timeout : (quiet ? maxAwaitTimeoutS : defaultAwaitTimeoutS);
     if (!handle && typeof args.requestId === 'string') {
       const requestId = args.requestId;
       // missing 时允许本次调用内最多 3 次只读定位，间隔 100ms。
@@ -1158,13 +1162,13 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       }
       if (isTerminalFinal(row.state)) {
         // §2.4 不变式 1：已终态也尊重 cursor——先交付窗口，再报终态（在 finalizeResult 内一体返回）
-        return await finalizeResult({ row, requestCursor, tailLines, partialReason: PARTIAL_REASON.LIMIT, budget: context.budget });
+        return await finalizeResult({ row, requestCursor, tailLines, quiet, partialReason: PARTIAL_REASON.LIMIT, budget: context.budget });
       }
       if (timeoutS <= 0) {
         // 仅快照：一次对账 + 窗口，不等待
         row = await reconcile(handle);
         return await finalizeResult({
-          row, requestCursor, tailLines,
+          row, requestCursor, tailLines, quiet,
           partialReason: isTerminalFinal(row.state) ? PARTIAL_REASON.LIMIT : PARTIAL_REASON.RUNNING,
           budget: context.budget,
         });
@@ -1184,6 +1188,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         row: waitOut.row,
         requestCursor,
         tailLines,
+        quiet,
         partialReason,
         hint: waitOut.outcome === 'closing' ? '控制器已关闭；任务继续运行，可由新实例凭 nextAction.args 续查。' : '',
         budget: context.budget,
@@ -1192,7 +1197,8 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         result.data.nextAction = buildNextAction({
           kind: 'await',
           tool: 'ShellAwait',
-          args: awaitArgs(waitOut.row.handle, null),
+          // 静默等终态沿用 maxAwaitTimeoutS 上限，其余保持既有 30s 默认（G1）。
+          args: awaitArgs(waitOut.row.handle, null, quiet ? maxAwaitTimeoutS : defaultAwaitTimeoutS, { quiet, tailLines }),
           resubmitAllowed: false,
           hint: '控制器已关闭；任务继续运行，可由新实例凭 nextAction.args 续查。',
         });

@@ -2,11 +2,11 @@
 'use strict';
 /**
  * native/build-helper.cjs
- * 在隔离构建环境编译 receipt/journal helper（手册 §2.1/§7/§10；B批 §2.2 构建）。
+ * 在隔离构建环境编译 task helper（receipt / journal / lock；手册 §2.1/§7/§10；B批 §2.2 构建）。
  *
  * 用法：node native/build-helper.cjs <destDir>
  * 用 gcc 把 native/task-helper.c 编译成 <destDir>/vcp-task-helper（可执行，0700）。
- * 合同要求 helper 是**一个 C 二进制、两个固定子命令**（receipt / journal），
+ * 合同要求 helper 是**一个 C 二进制、三个固定子命令**（receipt / journal / lock），
  * 因此本脚本不再复制任何 .cjs 源码；Node 版本仅用于驱动构建。
  *
  * 登记（写 <destDir>/helper-build.json，供 G0 前置 ABI 核对与源码溯源）：
@@ -76,7 +76,7 @@ function main() {
     build_script: 'native/build-helper.cjs',
     build_script_sha256: sha256File(__filename),
     language: 'C',
-    subcommands: ['receipt', 'journal'],
+    subcommands: ['receipt', 'journal', 'lock'],
     compiler: run(GCC, ['--version']).split('\n')[0],
     libsystemd_dev_version: run('pkg-config', ['--modversion', 'libsystemd']),
     libsystemd_runtime: libsystemdSo,
@@ -86,7 +86,8 @@ function main() {
     binary_sha256: sha256,
     builtAt: new Date().toISOString(),
     builtBy_node: process.version,
-    note: 'one short-lived C binary with two fixed subcommands; no resident daemon; '
+    note: 'one C binary with three fixed subcommands (receipt/journal/lock); receipt/journal are '
+      + 'short-lived, lock is a resident flock holder driven by stdin EOF/SIGTERM; '
       + 'no interpreter dependency (PATH/shebang 无关)',
   };
   fs.writeFileSync(path.join(abs, 'helper-build.json'), JSON.stringify(meta, null, 2));
