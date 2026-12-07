@@ -7,11 +7,11 @@ const FULL_SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const FILE_HASH_STATE_MAX_SCOPES = 200;
 const FILE_HASH_STATE_MAX_PATHS = 500;
 const FILE_HASH_STATE_TTL_MS = 2 * 60 * 60 * 1000;
-function normalizeToolkitPath(rawPath) {
+function normalizeToolkitPath(rawPath, cwd) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
   const trimmed = rawPath.trim();
   if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
-  const baseDir = resolveDefaultCwd();
+  const baseDir = (typeof cwd === 'string' && cwd.trim()) ? cwd.trim() : resolveDefaultCwd();
   return path.resolve(baseDir, trimmed);
 }
 
@@ -19,9 +19,9 @@ function createFileHashStore() {
   const fileHashState = new Map();
   const conflictCounter = new Map();
 
-  function recordFileHash(scopeKey, rawPath, sha256, sourceTool) {
+  function recordFileHash(scopeKey, rawPath, sha256, sourceTool, cwd) {
     if (!scopeKey || typeof sha256 !== 'string' || !FULL_SHA256_HEX_RE.test(sha256.trim())) return;
-    const normPath = normalizeToolkitPath(rawPath);
+    const normPath = normalizeToolkitPath(rawPath, cwd);
     if (!normPath) return;
     const now = Date.now();
     let scopeMap = fileHashState.get(scopeKey);
@@ -55,9 +55,9 @@ function createFileHashStore() {
     }
   }
 
-  function lookupFileHash(scopeKey, rawPath) {
+  function lookupFileHash(scopeKey, rawPath, cwd) {
     if (!scopeKey) return null;
-    const normPath = normalizeToolkitPath(rawPath);
+    const normPath = normalizeToolkitPath(rawPath, cwd);
     if (!normPath) return null;
     const scopeMap = fileHashState.get(scopeKey);
     if (!scopeMap) return null;
@@ -72,9 +72,9 @@ function createFileHashStore() {
     return entry;
   }
 
-  function recordFileConflict(scopeKey, rawPath) {
+  function recordFileConflict(scopeKey, rawPath, cwd) {
     if (!scopeKey) return 1;
-    const normPath = normalizeToolkitPath(rawPath);
+    const normPath = normalizeToolkitPath(rawPath, cwd);
     if (!normPath) return 1;
     const scopeMap = fileHashState.get(scopeKey);
     if (scopeMap) scopeMap.delete(normPath);

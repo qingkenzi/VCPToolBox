@@ -44,7 +44,7 @@ function createSessionState() {
     };
   }
 
-  function prepareInboundArgs(args, scopeKey) {
+  function prepareInboundArgs(args, scopeKey, cwd) {
     let effectiveArgs = args;
 
     if (effectiveArgs && typeof effectiveArgs.cursor === 'string' && effectiveArgs.cursor.startsWith(CURSOR_ALIAS_PREFIX)) {
@@ -69,7 +69,7 @@ function createSessionState() {
       if (effectiveArgs.tool === 'EditFile') {
         const hasExplicitHash = typeof effectiveArgs.expectedHash === 'string' && effectiveArgs.expectedHash.trim().length > 0;
         if (!hasExplicitHash) {
-          const cached = lookupFileHash(scopeKey, effectiveArgs.path);
+          const cached = lookupFileHash(scopeKey, effectiveArgs.path, cwd);
           if (!cached) {
             return buildErrorReceipt(
               'EditFile',
@@ -83,7 +83,7 @@ function createSessionState() {
       } else if (effectiveArgs.tool === 'ReadFile') {
         const hasExplicitHash = typeof effectiveArgs.expectedHash === 'string' && effectiveArgs.expectedHash.trim().length > 0;
         if (effectiveArgs.path && !hasExplicitHash && Number(effectiveArgs.offset) > 1) {
-          const cached = lookupFileHash(scopeKey, effectiveArgs.path);
+          const cached = lookupFileHash(scopeKey, effectiveArgs.path, cwd);
           if (cached) {
             effectiveArgs = { ...effectiveArgs, expectedHash: cached.sha256 };
           } else {
@@ -99,7 +99,7 @@ function createSessionState() {
             let changed = false;
             const defaultOffset = Number(effectiveArgs.offset);
             const markUnpinned = (rawPath) => {
-              const norm = normalizeToolkitPath(rawPath);
+              const norm = normalizeToolkitPath(rawPath, cwd);
               if (norm) {
                 if (!unpinnedBatchPaths) unpinnedBatchPaths = new Set();
                 unpinnedBatchPaths.add(norm);
@@ -107,7 +107,7 @@ function createSessionState() {
             };
             const patched = parsedPaths.map(item => {
               if (typeof item === 'string' && defaultOffset > 1) {
-                const cached = lookupFileHash(scopeKey, item);
+                const cached = lookupFileHash(scopeKey, item, cwd);
                 if (cached) {
                   changed = true;
                   return { path: item, expectedHash: cached.sha256 };
@@ -118,7 +118,7 @@ function createSessionState() {
               if (item && typeof item === 'object' && !Array.isArray(item) && item.path && !item.expectedHash) {
                 const effOffset = item.offset !== undefined ? Number(item.offset) : defaultOffset;
                 if (effOffset > 1) {
-                  const cached = lookupFileHash(scopeKey, item.path);
+                  const cached = lookupFileHash(scopeKey, item.path, cwd);
                   if (cached) {
                     changed = true;
                     return { ...item, expectedHash: cached.sha256 };
@@ -141,6 +141,7 @@ function createSessionState() {
       effectiveArgs,
       hashContext: {
         scopeKey,
+        cwd,
         requestArgs: effectiveArgs,
         unpinnedRead,
         unpinnedBatchPaths
@@ -152,24 +153,24 @@ function createSessionState() {
     if (!hashContext?.scopeKey || !receipt || typeof receipt !== 'object' || receipt.protocolVersion !== 1) {
       return { conflictCount: 0, unpinnedRead: false, unpinnedBatchPaths: null };
     }
-    const { scopeKey, requestArgs } = hashContext;
+    const { scopeKey, requestArgs, cwd } = hashContext;
     if (receipt.status === 'error') {
       if (receipt.tool === 'WriteFile' && receipt.data?.batch && typeof receipt.data.batch === 'object') {
         const batchObj = receipt.data.batch;
         if (batchObj.hashes && typeof batchObj.hashes === 'object') {
           for (const [p, h] of Object.entries(batchObj.hashes)) {
-            recordFileHash(scopeKey, p, h, 'WriteFile');
+            recordFileHash(scopeKey, p, h, 'WriteFile', cwd);
           }
         }
         if (Array.isArray(batchObj.completed)) {
           for (const item of batchObj.completed) {
-            if (item?.hash && item.path) recordFileHash(scopeKey, item.path, item.hash, 'WriteFile');
+            if (item?.hash && item.path) recordFileHash(scopeKey, item.path, item.hash, 'WriteFile', cwd);
           }
         }
       }
       if (receipt.tool === 'EditFile' && receipt.error?.code === 'CONFLICT') {
         const targetPath = receipt.data?.path || requestArgs?.path;
-        const conflictCount = recordFileConflict(scopeKey, targetPath);
+        const conflictCount = recordFileConflict(scopeKey, targetPath, cwd);
         return { conflictCount, unpinnedRead: false, unpinnedBatchPaths: null };
       }
       return { conflictCount: 0, unpinnedRead: false, unpinnedBatchPaths: null };
@@ -183,25 +184,25 @@ function createSessionState() {
       if (data.batch === true) {
         if (data.hashes && typeof data.hashes === 'object') {
           for (const [p, h] of Object.entries(data.hashes)) {
-            recordFileHash(scopeKey, p, h, 'ReadFile');
+            recordFileHash(scopeKey, p, h, 'ReadFile', cwd);
           }
         }
         if (Array.isArray(data.files)) {
           for (const f of data.files) {
             if (f?.status === 'success' && f.baseHash) {
-              recordFileHash(scopeKey, f.path || f.requestedPath, f.baseHash, 'ReadFile');
+              recordFileHash(scopeKey, f.path || f.requestedPath, f.baseHash, 'ReadFile', cwd);
             }
           }
         }
       } else if (data.baseHash) {
         const targetPath = data.path || requestArgs?.path;
-        recordFileHash(scopeKey, targetPath, data.baseHash, 'ReadFile');
+        recordFileHash(scopeKey, targetPath, data.baseHash, 'ReadFile', cwd);
       }
     } else if (tool === 'Search') {
       if (Array.isArray(data.evidence)) {
         for (const item of data.evidence) {
           if (item?.versioned === true && item.sha256 && item.path) {
-            recordFileHash(scopeKey, item.path, item.sha256, 'Search');
+            recordFileHash(scopeKey, item.path, item.sha256, 'Search', cwd);
           }
         }
       }
@@ -209,21 +210,21 @@ function createSessionState() {
       if (data.batch === true) {
         if (data.hashes && typeof data.hashes === 'object') {
           for (const [p, h] of Object.entries(data.hashes)) {
-            recordFileHash(scopeKey, p, h, 'WriteFile');
+            recordFileHash(scopeKey, p, h, 'WriteFile', cwd);
           }
         }
         if (Array.isArray(data.files)) {
           for (const f of data.files) {
-            if (f?.hash && f.path) recordFileHash(scopeKey, f.path, f.hash, 'WriteFile');
+            if (f?.hash && f.path) recordFileHash(scopeKey, f.path, f.hash, 'WriteFile', cwd);
           }
         }
       } else {
         const h = data.mutation?.observedHash || data.postHash;
-        recordFileHash(scopeKey, data.path || requestArgs?.path, h, 'WriteFile');
+        recordFileHash(scopeKey, data.path || requestArgs?.path, h, 'WriteFile', cwd);
       }
     } else if (tool === 'EditFile') {
       const h = data.mutation?.observedHash || data.postHash;
-      recordFileHash(scopeKey, data.path || requestArgs?.path, h, 'EditFile');
+      recordFileHash(scopeKey, data.path || requestArgs?.path, h, 'EditFile', cwd);
     }
     return {
       conflictCount: 0,

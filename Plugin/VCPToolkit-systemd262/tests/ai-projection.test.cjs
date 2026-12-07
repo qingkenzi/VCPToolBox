@@ -324,3 +324,68 @@ test('ai-projection: VCPToolkit.processToolCall 仅在宿主直连(pluginName)�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ai-projection: createToolkitInstance 多实例隔离与动态 cwd 相对路径隐式 CAS', async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp262-inst-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'vcp262-inst-b-'));
+  fs.mkdirSync(path.join(dirA, 'sub'), { recursive: true });
+  fs.mkdirSync(path.join(dirB, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dirA, 'sub', 'note.txt'), 'hello A\n', 'utf8');
+  fs.writeFileSync(path.join(dirB, 'sub', 'note.txt'), 'hello B\n', 'utf8');
+
+  const toolkitPath = require.resolve('../VCPToolkit.js');
+  const { createToolkitInstance } = require(toolkitPath);
+  const instA = createToolkitInstance();
+  const instB = createToolkitInstance();
+  try {
+    await instA.initialize({ taskController: { enabled: false } });
+    await instB.initialize({ taskController: { enabled: false } });
+
+    const ctxA = { pluginName: 'dsh-toolkit-262', sessionKey: 'sess-shared', cwd: dirA };
+    const ctxB = { pluginName: 'dsh-toolkit-262', sessionKey: 'sess-shared', cwd: dirB };
+
+    // instA 在 dirA 下按相对路径 ReadFile 入账
+    const readA = await instA.processToolCall({ tool: 'ReadFile', path: 'sub/note.txt' }, ctxA);
+    assert.equal(readA.status, 'success');
+
+    // 同 sessionKey 不同 cwd（dirB）下直接 EditFile 必须命中 HASH_STATE_MISSING（不跨工作区碰撞）
+    const crossCwdEdit = await instA.processToolCall(
+      { tool: 'EditFile', path: 'sub/note.txt', edits: [{ oldText: 'hello B', newText: 'bad' }] },
+      ctxB
+    );
+    assert.equal(crossCwdEdit.status, 'error');
+    assert.equal(crossCwdEdit.code, 'HASH_STATE_MISSING');
+
+    // 不同实例 instB 的 sessionState 独立，即使同 sessionKey + 同 cwd 也不共享账本
+    const crossInstEdit = await instB.processToolCall(
+      { tool: 'EditFile', path: 'sub/note.txt', edits: [{ oldText: 'hello A', newText: 'bad' }] },
+      ctxA
+    );
+    assert.equal(crossInstEdit.status, 'error');
+    assert.equal(crossInstEdit.code, 'HASH_STATE_MISSING');
+
+    // instA 在 dirA 下按相对路径省略 expectedHash 直接 EditFile 成功
+    const okEditA = await instA.processToolCall(
+      { tool: 'EditFile', path: 'sub/note.txt', edits: [{ oldText: 'hello A', newText: 'hi A' }] },
+      ctxA
+    );
+    assert.equal(okEditA.status, 'success');
+    assert.equal(fs.readFileSync(path.join(dirA, 'sub', 'note.txt'), 'utf8'), 'hi A\n');
+    assert.equal(fs.readFileSync(path.join(dirB, 'sub', 'note.txt'), 'utf8'), 'hello B\n');
+
+    // 关闭 instA 不影响 instB，且默认不清理 require.cache
+    await instA.shutdown();
+    assert.ok(require.cache[toolkitPath], 'createToolkitInstance shutdown must keep require.cache by default');
+    const closedRes = await instA.processToolCall({ tool: 'ReadFile', path: 'sub/note.txt' }, ctxA);
+    assert.equal(closedRes.status, 'error');
+    assert.equal(closedRes.code, 'RUNTIME_CLOSED');
+
+    const readB = await instB.processToolCall({ tool: 'ReadFile', path: 'sub/note.txt' }, ctxB);
+    assert.equal(readB.status, 'success');
+  } finally {
+    await instA.shutdown();
+    await instB.shutdown();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

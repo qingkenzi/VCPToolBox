@@ -38,46 +38,8 @@ const { createSessionState } = require('./runtime/session-state.js');
 const { attachHostProjection } = require('./runtime/ai-projection.js');
 
 const PLUGIN_DIR = __dirname;
-const sessionState = createSessionState();
-
-// ── 模块级生命周期（单实例）──
-let runtime = null;          // 唯一实例（首次创建后不再重建）
-let initPromise = null;      // 共享初始过程
-let configSnapshot = null;   // 首次初始化固化配置
-let initState = 'new';       // new | initializing | ready | failed | closed
-let initFailure = null;       // 初始化失败的原始错误对象（E-8：供兜底按 e.code 细分归因）
-let shutdownPromise = null;  // 共享关闭过程（并发 shutdown 等同一过程）
-let taskController = null;   // C 批组合：config.taskController.enabled===true 才创建；默认 null（旧路径不变，待主审放行）
-
-// ── Shell 能力门（确定性降级）──
-// 背景：better-sqlite3 是绑定 Node ABI 的原生模块。宿主用另一个解释器拉起
-// 插件时 dlopen 会失败（实测：systemd Node24/ABI137 vs PATH node22/ABI127）。
-// 该失败此前经 services.initialize 传播为全局 initState='failed' → processToolCall
-// 对**所有**工具（含不需要任何原生依赖的 ReadFile/Search）都返回 initFailureResult，
-// 且只回“某依赖不可用”这种无行动指向的文案。
-//
-// 确定性降级（主审定位：下沉物理细节，上浮场景感知）：
-//  - Shell 后端=一个可降级能力。preflight 失败 → 门关闭并记录**分类后**的可行动原因；
-//    Shell 三入口返回结构化不可用，其余 ReadFile/WriteFile/EditFile/Search 完全不受影响。
-//  - 门**不是**静默回退：preflight 失败即锁定不可用（gate='gated'），绝不静默降级到 legacy。
-//    理由（历史教训）：ABI/解释器不匹配是**部署错误**，正确修法是用**构建它的同一 Node**
-//    运行/测试；曾提供 legacyShell 逃生门去糊，收益为负（奖励错误部署、掩盖腐坏），已移除。
-//  - 门态严格收敛为二态（deterministic / gated）：legacyShell 过渡路径已彻底移除。
-let shellGateMode = 'deterministic'; // 'deterministic' | 'gated'
-let shellGateReason = '';
-
-/** 关闭 Shell 门：结构化不可用（绝不静默回退到旧路径）。 */
-function closeShellGate(reason) {
-  shellGateMode = 'gated';
-  shellGateReason = reason;
-}
-
-
-
-/** Shell 能力门快照（诊断/验收用；不进协议结果体，避免占用 Agent 上下文）。 */
-function shellGateSnapshot() {
-  return { open: shellGateMode !== 'gated', mode: shellGateMode, reason: shellGateReason };
-}
+// 实例级生命周期状态与 Shell 能力门收敛在 createToolkitInstance() 闭包内；
+// 模块顶层默认导出委托给 defaultInstance（开启 clearRequireCacheOnShutdown 保持 VCP 热重载行为）。
 
 /** 统一的“Shell 不可用”结构化结果（门关/失效后端共用，避免两处文案漂移）。 */
 function gatedShellResult(message) {
@@ -107,79 +69,9 @@ function gatedShellResult(message) {
   };
 }
 
-/** 闭门 adapter：与 Shell 三入口同形（resultKind='protocol-v1'），返回结构化不可用。 */
-function buildGatedShellEntry() {
-  return {
-    resultKind: 'protocol-v1',
-    decode: (raw) => (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {},
-    async execute() {
-      // R01 步骤 5：执行时读取当前门态。initialize 之后门可能因 controller 初始化失败而关闭，
-      // 而 registry 仍持有本入口——此处按当前门态返回，绝不穿透到已失效后端。
-      return gatedShellResult(shellGateReason || 'Shell backend unavailable.');
-    },
-  };
-}
 
-/**
- * 给真实 controller 的 Shell entry 包一层**执行时门态检查**（R01 步骤 5）。
- * 目的：registry 在 ensureInitialized 时一次性构建；若随后 controller.initialize() 失败
- * 导致门关闭，registry 里的 entry 仍绑定着失效 controller。此包装保证调用时先看门态，
- * 门关则返回结构化不可用，不把请求穿到已失效 controller。
- */
-function withShellGateCheck(entry) {
-  return {
-    resultKind: entry.resultKind || 'protocol-v1',
-    decode: entry.decode,
-    async execute(decoded, context, services) {
-      if (shellGateMode === 'gated') return gatedShellResult(shellGateReason);
-      return entry.execute(decoded, context, services);
-    },
-  };
-}
 
-function buildShellEntries(controller) {
-  if (controller && shellGateMode !== 'gated') {
-    const shell = createShellAdapters(controller);
-    return { ShellRun: shell.ShellRun, ShellAwait: shell.ShellAwait, ShellKill: shell.ShellKill };
-  }
-  const gated = buildGatedShellEntry();
-  return { ShellRun: gated, ShellAwait: gated, ShellKill: gated };
-}
 
-function buildRegistry(controller) {
-  const entries = {
-    // ReadFile（第三阶段第四件补齐 · 裁定 B）：直产 protocol-v1。
-    // 注：本 adapter 同时保留裸 entry 兼容形态（见 readFile.js），故此处用 spread 与其余三件统一。
-    ...createReadFileAdapter(
-      (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'ReadFile.js')).readExecute(args, ctx)),
-    // WriteFile（第三阶段第二件重造 · 裁定 B）：对内直产 protocol-v1，不再走 legacy 桥接。
-    ...createWriteFileAdapter(
-      (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'WriteFile.js')).writeExecute(args, ctx)),
-    // EditFile（第三阶段第四件重造 · 裁定 B）：对内直产 protocol-v1，不再走 legacy 桥接。
-    // 同时修正缺陷③（O_TRUNC 就地写 → 原子替换）与权限静默降权（0o644 硬编码）。
-    ...createEditFileAdapter(
-      (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'EditFile.js')).editExecute(args, ctx)),
-    // Search（第三阶段首件重造 · 裁定 B）：对内直产 protocol-v1，不再走 legacy 桥接。
-    // adapter 声明 resultKind='protocol-v1'，由 runtime 走 protocol-v1 唯一转换路径。
-    ...createSearchAdapter(
-      (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'Search.js')).searchExecute(args, ctx)),
-  };
-  if (controller) {
-    // C 批（§0.2 白名单）：Shell 三入口接真 controller；七个入口名与 resultKind 语义不变。
-    const shell = (shellGateMode !== 'gated') ? createShellAdapters(controller) : buildShellEntries(null);
-    // R01：包执行时门态检查，防 initialize 后门已关闭而 registry 仍调用失效 controller。
-    entries.ShellRun = withShellGateCheck(shell.ShellRun);
-    entries.ShellAwait = withShellGateCheck(shell.ShellAwait);
-    entries.ShellKill = withShellGateCheck(shell.ShellKill);
-  } else {
-    // 门关（或未启用确定性任务后端）：结构化不可用，绝不回退到旧路径。
-    const shell = buildShellEntries(null);
-    entries.ShellRun = shell.ShellRun;
-    entries.ShellAwait = shell.ShellAwait;
-    entries.ShellKill = shell.ShellKill;
-  }
-  return createRegistry(entries);
-}
 
 /**
  * C 批组合根：由 config.taskController 构建真实 task controller（默认 OFF）。
@@ -337,6 +229,92 @@ function createConfiguredTaskController(config) {
     ...(tc.ids && typeof tc.ids === 'object' ? { ids: tc.ids } : {}),
   });
 }
+
+function createToolkitInstance(options = {}) {
+  const clearRequireCacheOnShutdown = Boolean(options && options.clearRequireCacheOnShutdown === true);
+  const sessionState = createSessionState();
+
+  // ── 实例级生命周期 ──
+  let runtime = null;          // 唯一实例（首次创建后不再重建）
+  let initPromise = null;      // 共享初始过程
+  let configSnapshot = null;   // 首次初始化固化配置
+  let initState = 'new';       // new | initializing | ready | failed | closed
+  let initFailure = null;      // 初始化失败的原始错误对象（E-8：供兜底按 e.code 细分归因）
+  let shutdownPromise = null;  // 共享关闭过程（并发 shutdown 等同一过程）
+  let taskController = null;   // C 批组合：config.taskController.enabled===true 才创建
+
+  // ── Shell 能力门（确定性降级：二态 deterministic | gated）──
+  let shellGateMode = 'deterministic';
+  let shellGateReason = '';
+
+  /** 关闭 Shell 门：结构化不可用（绝不静默回退到旧路径）。 */
+  function closeShellGate(reason) {
+    shellGateMode = 'gated';
+    shellGateReason = reason;
+  }
+
+  /** Shell 能力门快照（诊断/验收用；不进协议结果体，避免占用 Agent 上下文）。 */
+  function shellGateSnapshot() {
+    return { open: shellGateMode !== 'gated', mode: shellGateMode, reason: shellGateReason };
+  }
+
+  /** 闭门 adapter：与 Shell 三入口同形（resultKind='protocol-v1'），返回结构化不可用。 */
+  function buildGatedShellEntry() {
+    return {
+      resultKind: 'protocol-v1',
+      decode: (raw) => (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {},
+      async execute() {
+        // R01 步骤 5：执行时读取当前门态，绝不穿透到已失效后端。
+        return gatedShellResult(shellGateReason || 'Shell backend unavailable.');
+      },
+    };
+  }
+
+  /** 给真实 controller 的 Shell entry 包一层执行时门态检查（R01 步骤 5）。 */
+  function withShellGateCheck(entry) {
+    return {
+      resultKind: entry.resultKind || 'protocol-v1',
+      decode: entry.decode,
+      async execute(decoded, context, services) {
+        if (shellGateMode === 'gated') return gatedShellResult(shellGateReason);
+        return entry.execute(decoded, context, services);
+      },
+    };
+  }
+
+  function buildShellEntries(controller) {
+    if (controller && shellGateMode !== 'gated') {
+      const shell = createShellAdapters(controller);
+      return { ShellRun: shell.ShellRun, ShellAwait: shell.ShellAwait, ShellKill: shell.ShellKill };
+    }
+    const gated = buildGatedShellEntry();
+    return { ShellRun: gated, ShellAwait: gated, ShellKill: gated };
+  }
+
+  function buildRegistry(controller) {
+    const entries = {
+      ...createReadFileAdapter(
+        (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'ReadFile.js')).readExecute(args, ctx)),
+      ...createWriteFileAdapter(
+        (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'WriteFile.js')).writeExecute(args, ctx)),
+      ...createEditFileAdapter(
+        (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'EditFile.js')).editExecute(args, ctx)),
+      ...createSearchAdapter(
+        (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'Search.js')).searchExecute(args, ctx)),
+    };
+    if (controller) {
+      const shell = (shellGateMode !== 'gated') ? createShellAdapters(controller) : buildShellEntries(null);
+      entries.ShellRun = withShellGateCheck(shell.ShellRun);
+      entries.ShellAwait = withShellGateCheck(shell.ShellAwait);
+      entries.ShellKill = withShellGateCheck(shell.ShellKill);
+    } else {
+      const shell = buildShellEntries(null);
+      entries.ShellRun = shell.ShellRun;
+      entries.ShellAwait = shell.ShellAwait;
+      entries.ShellKill = shell.ShellKill;
+    }
+    return createRegistry(entries);
+  }
 
 function buildServices(controller) {
   const services = {
@@ -570,7 +548,12 @@ async function processToolCall(args = {}, context = {}) {
   if (!isHostDirectCall) {
     return runtime.execute(args, context);
   }
-  const prepared = sessionState.prepareInboundArgs(args, scopeKey);
+  const effectiveCwd = (context && typeof context.cwd === 'string' && context.cwd.trim())
+    ? context.cwd.trim()
+    : (configSnapshot && typeof configSnapshot.cwd === 'string' && configSnapshot.cwd.trim()
+      ? configSnapshot.cwd.trim()
+      : undefined);
+  const prepared = sessionState.prepareInboundArgs(args, scopeKey, effectiveCwd);
   if (!prepared.ok) {
     return finalizeHostResult(toHostResult(prepared.errorReceipt));
   }
@@ -598,25 +581,47 @@ function shutdown() {
     // 宿主热重载「shutdown → require → initialize」时不仅入口归零，子模块变更也能同步生效，
     // 同时避免重复加载 better-sqlite3 等原生二进制触发异常。
     // closed 的单向语义不变：本实例引用仍拒绝一切调用，只是不再充当后代的缓存来源。
-    const sep = require('node:path').sep;
-    const pluginPrefix = __dirname.endsWith(sep) ? __dirname : `${__dirname}${sep}`;
-    const nmSegment = `${sep}node_modules${sep}`;
-    for (const key of Object.keys(require.cache)) {
-      if (key === __filename) {
+    if (clearRequireCacheOnShutdown) {
+      const sep = require('node:path').sep;
+      const pluginPrefix = __dirname.endsWith(sep) ? __dirname : `${__dirname}${sep}`;
+      const nmSegment = `${sep}node_modules${sep}`;
+      for (const key of Object.keys(require.cache)) {
+        if (key === __filename) {
+          delete require.cache[key];
+          continue;
+        }
+        if (!key.startsWith(pluginPrefix)) continue;
+        if (key.includes(nmSegment) || key.endsWith('.node')) continue;
         delete require.cache[key];
-        continue;
       }
-      if (!key.startsWith(pluginPrefix)) continue;
-      if (key.includes(nmSegment) || key.endsWith('.node')) continue;
-      delete require.cache[key];
     }
   })();
   shutdownPromise = p;
   return p;
 }
 
+  return {
+    initialize,
+    processToolCall,
+    shutdown,
+    getShellGate: () => shellGateSnapshot(),
+    sessionState,
+  };
+}
+
+const defaultInstance = createToolkitInstance({ clearRequireCacheOnShutdown: true });
+
 // createConfiguredTaskController 导出仅为装配门控可测（缺省/关闭→null、开启缺键→抛、
 // 齐键→六方法控制器）；initialize/processToolCall/shutdown 对外签名不变。
-module.exports = { initialize, processToolCall, shutdown, createConfiguredTaskController, buildBudgetLimits, BUDGET_DEFAULT,
+// createToolkitInstance 供同进程多宿主复用（如 dsh-toolkit-262 薄壳），默认不清理 require.cache。
+module.exports = {
+  initialize: defaultInstance.initialize,
+  processToolCall: defaultInstance.processToolCall,
+  shutdown: defaultInstance.shutdown,
+  createToolkitInstance,
+  createConfiguredTaskController,
+  buildBudgetLimits,
+  BUDGET_DEFAULT,
   // 测试/诊断用：Shell 能力门状态（不进协议结果）。
-  getShellGate: () => shellGateSnapshot() };
+  getShellGate: defaultInstance.getShellGate,
+};
