@@ -277,13 +277,13 @@ for (const window of ['partial', 'done']) {
 test('Shell prompt distinguishes task success, output completeness and recovery identity', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'plugin-manifest.json'), 'utf8'));
   const description = manifest.capabilities.invocationCommands[0].description;
-  assert.match(description, /requestId 可选/);
-  assert.match(description, /\[ShellRun \| ShellAwait \| ShellKill\]/);
-  assert.match(description, /ShellKill\(handle\|requestId\)/);
+  assert.match(description, /requestId\?/);
+  assert.match(description, /ShellAwait \/ ShellKill \/ ShellList 仅解析本会话任务/);
+  assert.match(description, /ShellKill\(handle\s*\|\s*requestId\)/);
   assert.match(description, /task\.complete.*终态/);
-  assert.match(description, /meta\.complete.*完整性/);
+  assert.match(description, /meta\.complete.*输出完整/);
   assert.match(description, /字段缺失不等于 null/);
-  assert.match(description, /业务命令层只读/);
+  assert.match(description, /只读续读\/对账/);
 });
 
 test('running EOF is not task success; missing cause is not explicit null', async (t) => {

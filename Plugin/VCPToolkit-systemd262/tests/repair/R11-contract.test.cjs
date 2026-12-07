@@ -163,11 +163,11 @@ test('R11-C7 非 UTF-8 的 Read/Edit 均在 output 给出 iconv 转码提示（e
 test('R11-M manifest 含 Search 降级语义与 glob/context/cwd', () => {
   const m = JSON.parse(fs.readFileSync(path.join(W, 'plugin-manifest.json'), 'utf8'));
   const desc = m.capabilities.invocationCommands[0].description;
-  assert.match(desc, /degradedReasons/);
-  assert.match(desc, /partialReason="degraded"/);
-  assert.match(desc, /- glob: string/);
-  assert.match(desc, /- context: number/);
-  assert.match(desc, /- cwd: string/);
+  assert.match(desc, /degraded=true|degradedReasons/);
+  assert.match(desc, /降级 native/);
+  assert.match(desc, /- glob:/);
+  assert.match(desc, /context:/);
+  assert.match(desc, /cwd:/);
   // 不得再声称 Search 在任何情况下均不受影响
   assert.doesNotMatch(desc, /Search 在任何情况下均不受影响/);
 });

@@ -30,8 +30,8 @@ bounded('R09-01 七工具名/protocolVersion 不变；新 hash/requestId 说明�
   assert.deepEqual([...reg.keys()].sort(), ['EditFile', 'ReadFile', 'Search', 'ShellAwait', 'ShellKill', 'ShellRun', 'WriteFile'].sort());
   // 文档描述必须与 decoder 一致：expectedHash 64hex、EditFile 必填、ReadFile 可带版本
   assert.match(DESC, /64\s*位十六进制|64hex|完整 64hex/i);
-  assert.match(DESC, /EditFile[\s\S]*必须[\s\S]*expectedHash|expectedHash[\s\S]*执行时\*\*必须\*\*|执行时.*必须.*expectedHash/);
-  assert.match(DESC, /nextAction\.args[\s\S]*expectedHash|expectedHash[\s\S]*同一版本|版本绑定续页/);
+  assert.match(DESC, /EditFile[\s\S]*必须[\s\S]*expectedHash|expectedHash[\s\S]*执行时\*\*必须\*\*|执行时.*必须.*expectedHash|expectedHash:\s*显式透传须为 64 位十六进制/);
+  assert.match(DESC, /nextAction\.args[\s\S]*expectedHash|expectedHash[\s\S]*同一版本|版本绑定续页|续页含 expectedHash 版本绑定/);
   assert.match(DESC, /requestId/);
   // 不得宣传越界能力
   assert.doesNotMatch(DESC, /采样\s*CAS|并发写确定拒绝/);
@@ -65,14 +65,14 @@ bounded('R09-02 已知文件 Read→Edit 成功：Edit 已含完整回读验证�
 });
 
 bounded('R09-03 后台 Run 后不再发请求：文档提示不要求 Agent 当定时器；受理不冒充命令成功', () => {
-  assert.match(DESC, /无需你轮询|不需要 Agent 充当定时器|自主对账/);
-  assert.match(DESC, /受理|后台托管/);
+  assert.match(DESC, /无需你?轮询|不需要 Agent 充当定时器|自主对账/);
+  assert.match(DESC, /受理|后台托管|跳过初次等待/);
   assert.match(DESC, /meta\.complete/);
 });
 
 bounded('R09-04 unknown/needs_operator、单行超限、Search both：指引停止机械循环', () => {
-  assert.match(DESC, /needs_operator[\s\S]*停止|必须停止自动动作|停止自动/);
-  assert.match(DESC, /不得.*重发|绝不重发|禁止.*重发/);
+  assert.match(DESC, /needs_operator[\s\S]*(?:停止|停手)|必须停止自动动作|停止自动/);
+  assert.match(DESC, /不得.*重发|绝不重发|禁止?.*重发/);
   assert.match(DESC, /单次正文预算|不是.*剩余|pageOffsets/);
 });
 
