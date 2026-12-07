@@ -4,7 +4,9 @@
  *
  * 覆盖：
  *  1) 参数严格解码：state active(默认)/terminal/all；limit 正整数 1..100 默认 20；
- *     非法 state、字符串数字、小数、0/越界、null/布尔 → INVALID_ARGUMENT。
+ *     adapter 层复用 decodeSafePositiveInt 兼容纯十进制正整数字符串（如 VCP 文本宏 "5"），
+ *     非法 state、非纯十进制/带空白/小数/0/越界字符串与 null/布尔 → INVALID_ARGUMENT；
+ *     controller 层仅接收已解码安全整数。
  *  2) active/terminal/all 过滤、createdAt DESC 排序、limit 截断、紧凑字段与 command 单行截断。
  *  3) 跨会话隔离：A/B 互不可见；无会话调用方只见 '' 任务；旧库历史 NULL 行对任何调用方不可见。
  *  4) v3 → v4 平滑迁移：旧任务保留且不泄露，新列/索引存在，重复打开幂等。
@@ -123,20 +125,28 @@ function task(handle, { createdAt, sessionKey = '', state = 'queued', requestId 
 
 // ───────────────────────── 1. 解码严格性 ─────────────────────────
 
-test('SHELLLIST-01 参数解码：state/limit 严格校验（字符串数字与越界均 INVALID_ARGUMENT）', () => {
+test('SHELLLIST-01 参数解码：state/limit 严格校验（兼容纯十进制整数字符串，拒绝非法形态与越界）', () => {
   const { decodeShellListArgs } = shellAdapter;
   assert.deepEqual(decodeShellListArgs({}), {});
   assert.deepEqual(decodeShellListArgs({ state: 'active', limit: 20 }), { state: 'active', limit: 20 });
   assert.deepEqual(decodeShellListArgs({ state: 'terminal', limit: 1 }), { state: 'terminal', limit: 1 });
   assert.deepEqual(decodeShellListArgs({ state: 'all', limit: 100 }), { state: 'all', limit: 100 });
+  // VCP 文本宏入口传参均为字符串：兼容纯十进制正整数字符串 1..100
+  assert.deepEqual(decodeShellListArgs({ state: 'all', limit: '5' }), { state: 'all', limit: 5 });
+  assert.deepEqual(decodeShellListArgs({ state: 'active', limit: '1' }), { state: 'active', limit: 1 });
+  assert.deepEqual(decodeShellListArgs({ state: 'terminal', limit: '100' }), { state: 'terminal', limit: 100 });
   // 丢弃无关字段（含 raw args 伪造的会话键）
   assert.deepEqual(decodeShellListArgs({ junk: 1, sessionKey: 'sess-A' }), {});
 
   for (const bad of [{ state: 'nope' }, { state: '' }, { state: null }, { state: 1 }, { state: true }]) {
     assert.throws(() => decodeShellListArgs(bad), (e) => e.code === 'INVALID_ARGUMENT', JSON.stringify(bad));
   }
-  for (const bad of [{ limit: '20' }, { limit: 2.5 }, { limit: 0 }, { limit: 101 }, { limit: -1 },
-    { limit: null }, { limit: true }, { limit: Number.NaN }, { limit: Number.MAX_SAFE_INTEGER + 1 }]) {
+  for (const bad of [
+    { limit: '' }, { limit: '0' }, { limit: '101' }, { limit: '-1' }, { limit: '2.5' },
+    { limit: ' 20' }, { limit: '20 ' }, { limit: '1e2' }, { limit: 'abc' },
+    { limit: 2.5 }, { limit: 0 }, { limit: 101 }, { limit: -1 },
+    { limit: null }, { limit: true }, { limit: Number.NaN }, { limit: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
     assert.throws(() => decodeShellListArgs(bad), (e) => e.code === 'INVALID_ARGUMENT', JSON.stringify(bad));
   }
   assert.throws(() => decodeShellListArgs(null), (e) => e.code === 'INVALID_ARGUMENT');

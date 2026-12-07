@@ -37,7 +37,7 @@ const DEFAULT_QUIET_TIMEOUT_SECONDS = 90;
 const MAX_TAIL_LINES = 500;
 
 // B-6（2026-10-10）：解码原语统一从 runtime/decode.js 取（唯一事实源，不再就地复制）。
-const { invalid, isPlainObject, decodeStrictBool } = require('../decode');
+const { invalid, isPlainObject, decodeStrictBool, decodeSafePositiveInt } = require('../decode');
 
 /**
  * 解码 timeout（秒）。§2.5 外部输入边界（C 批补正）：
@@ -198,8 +198,9 @@ function decodeShellAwaitArgs(raw) {
 /**
  * 解码 ShellList 参数（严格）：
  *  - state：可选字符串，仅 'active'（默认）| 'terminal' | 'all'；其余值 INVALID_ARGUMENT。
- *  - limit：可选正整数，默认 20，上限 100；非 number、小数、不安全整数、字符串数字、越界均拒绝。
- *    （刻意不接受 "20" 这类数字字符串：本工具是只读枚举，宁可让参数形状错误显式报错。）
+ *  - limit：可选正整数，默认 20，上限 100；复用 runtime/decode.js::decodeSafePositiveInt，
+ *    同时接受安全正整数与纯十进制正整数字符串（如 VCP 文本宏传入的 "5"），
+ *    拒绝小数、空白、布尔、0/负数、非安全整数与越界值。
  * 不读取 raw args 中的任何会话键：会话作用域只由可信 hostContext.sessionKey 派生。
  * @returns {{state?: string, limit?: number}}
  */
@@ -213,11 +214,16 @@ function decodeShellListArgs(raw) {
     decoded.state = raw.state;
   }
   if (raw.limit !== undefined) {
-    if (typeof raw.limit !== 'number' || !Number.isSafeInteger(raw.limit)
-        || raw.limit < 1 || raw.limit > LIST_LIMIT_MAX) {
+    let n;
+    try {
+      n = decodeSafePositiveInt(raw.limit, 'ShellList', '"limit"');
+    } catch {
       throw invalid(`ShellList: "limit" must be a safe integer between 1 and ${LIST_LIMIT_MAX}.`);
     }
-    decoded.limit = raw.limit;
+    if (n > LIST_LIMIT_MAX) {
+      throw invalid(`ShellList: "limit" must be a safe integer between 1 and ${LIST_LIMIT_MAX}.`);
+    }
+    decoded.limit = n;
   }
   return decoded;
 }
