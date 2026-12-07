@@ -88,9 +88,14 @@ test('ShellAwait：handle 必填非空字符串；cursor 可选非空字符串',
 
 // ───────────────────────── ShellKill ─────────────────────────
 
-test('ShellKill：仅 handle，且丢弃其余字段', () => {
+test('ShellKill：handle 与 requestId 严格二选一，且丢弃其余字段', () => {
   assert.deepEqual(decodeShellKillArgs({ handle: 'h', junk: 1 }), { handle: 'h' });
+  assert.deepEqual(decodeShellKillArgs({ requestId: 'req-kill_01:ok', junk: 1 }), { requestId: 'req-kill_01:ok' });
+  assert.throws(() => decodeShellKillArgs({}), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.throws(() => decodeShellKillArgs({ handle: 'h', requestId: 'req-1' }), (e) => e.code === 'INVALID_ARGUMENT');
   assert.throws(() => decodeShellKillArgs({ handle: '' }), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.throws(() => decodeShellKillArgs({ requestId: '' }), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.throws(() => decodeShellKillArgs({ requestId: 'bad id with space' }), (e) => e.code === 'INVALID_ARGUMENT');
 });
 
 // ───────────────────────── EditFile / ReadFile 边界 ─────────────────────────

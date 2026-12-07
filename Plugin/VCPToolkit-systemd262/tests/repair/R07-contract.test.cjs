@@ -214,11 +214,58 @@ bounded('R07-08 提交后重建 controller，以相同键再次 Run 复用持久
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-bounded('R07-adapter ShellAwait handle/requestId 二选一解码', () => {
+bounded('R07-09 ShellKill 支持 handle/requestId 二选一；missing 与过期墓碑不触发 Stop', async () => {
+  const store = makeMemoryStore();
+  store.recordStopRequest = async (h, { patch }) => {
+    const t = store._tasks.get(h);
+    if (patch) Object.assign(t, patch);
+    t.revision++;
+    return { changed: true, task: { ...t } };
+  };
+  const client = makeClient();
+  const ctrl = createTaskController({ store, client, reader: makeReader(), clock: () => Date.now(), policy: { ...POLICY, stopWaitMs: 50 } });
+  await ctrl.initialize();
+  const r = await ctrl.run({ command: 'sleep 10', background: true, requestId: 'req-kill-1' }, {});
+  const handle = r.data.handle;
+
+  // handle 与 requestId 同传或均缺均拒
+  const both = await ctrl.kill({ handle, requestId: 'req-kill-1' }, {});
+  assert.equal(both.error.code, 'INVALID_ARGUMENT');
+  const neither = await ctrl.kill({}, {});
+  assert.equal(neither.error.code, 'INVALID_ARGUMENT');
+  assert.equal(client.calls.stop, 0);
+
+  // missing 请求键不得触发 Stop，返回 needs_operator
+  const miss = await ctrl.kill({ requestId: 'nonexistent-kill' }, {});
+  assert.equal(miss.status, 'error');
+  assert.equal(miss.data.requestId, 'nonexistent-kill');
+  assert.equal(miss.data.nextAction && miss.data.nextAction.kind, 'needs_operator');
+  assert.equal(client.calls.stop, 0, 'missing 不得触发 Stop');
+
+  // 过期墓碑不得触发 Stop，返回 CONFLICT + requestExpired
+  store._requests.set('req-kill-exp', { handle: 'sh-gone-kill', fingerprint: 'fp' });
+  const exp = await ctrl.kill({ requestId: 'req-kill-exp' }, {});
+  assert.equal(exp.error.code, 'CONFLICT');
+  assert.equal(exp.data.requestExpired, true);
+  assert.equal(client.calls.stop, 0, 'expired 不得触发 Stop');
+
+  // 仅凭 requestId 定位并发送 Stop
+  const killed = await ctrl.kill({ requestId: 'req-kill-1' }, {});
+  assert.equal(client.calls.stop, 1, '按 requestId 应定位到原任务并触发一次 Stop');
+  assert.equal(killed.data.handle, handle);
+  await ctrl.shutdown();
+});
+
+bounded('R07-adapter ShellAwait/ShellKill handle/requestId 二选一解码', () => {
   assert.deepEqual(shellAdapter.decodeShellAwaitArgs({ handle: 'h', timeout: '0' }), { handle: 'h', timeout: 0 });
   assert.deepEqual(shellAdapter.decodeShellAwaitArgs({ requestId: 'r.1', timeout: 0 }), { requestId: 'r.1', timeout: 0 });
   assert.throws(() => shellAdapter.decodeShellAwaitArgs({ handle: 'h', requestId: 'r' }), (e) => e.code === 'INVALID_ARGUMENT');
   assert.throws(() => shellAdapter.decodeShellAwaitArgs({ timeout: 0 }), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.deepEqual(shellAdapter.decodeShellKillArgs({ handle: 'h' }), { handle: 'h' });
+  assert.deepEqual(shellAdapter.decodeShellKillArgs({ requestId: 'r.1' }), { requestId: 'r.1' });
+  assert.throws(() => shellAdapter.decodeShellKillArgs({ handle: 'h', requestId: 'r' }), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.throws(() => shellAdapter.decodeShellKillArgs({}), (e) => e.code === 'INVALID_ARGUMENT');
+  assert.throws(() => shellAdapter.decodeShellKillArgs({ requestId: 'bad key' }), (e) => e.code === 'INVALID_ARGUMENT');
   assert.equal(shellAdapter.decodeShellRunArgs({ command: 'x', requestId: 'ok-1' }).requestId, 'ok-1');
   assert.throws(() => shellAdapter.decodeShellRunArgs({ command: 'x', requestId: 'bad key' }), (e) => e.code === 'INVALID_ARGUMENT');
 });

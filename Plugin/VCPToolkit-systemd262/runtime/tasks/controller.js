@@ -1113,29 +1113,9 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     }
     const timeoutS = Number.isSafeInteger(args.timeout) ? args.timeout : (quiet ? maxAwaitTimeoutS : defaultAwaitTimeoutS);
     if (!handle && typeof args.requestId === 'string') {
-      const requestId = args.requestId;
-      // missing 时允许本次调用内最多 3 次只读定位，间隔 100ms。
-      let lookup = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        lookup = await store.lookupRequest(requestId).catch((e) => ({ kind: 'error', error: e }));
-        if (lookup && lookup.kind === 'found') break;
-        if (lookup && lookup.kind === 'expired') break;
-        if (attempt < 2) await new Promise((r) => { const t = setTimeout(r, 100); if (t.unref) t.unref(); });
-      }
-      if (!lookup || lookup.kind === 'missing' || lookup.kind === 'error') {
-        return toErrorResult(
-          errWith('NOT_FOUND', `requestId ${requestId} not located`),
-          null,
-          {
-            requestId,
-            nextAction: buildNextAction({ kind: 'needs_operator', resubmitAllowed: false, hint: '请求键暂未定位：提交状态未确认，不得当作可安全重提；停止自动动作，交人工。' }),
-          },
-        );
-      }
-      if (lookup.kind === 'expired') {
-        return buildConflictRequestResult(requestId, 'REQUEST_EXPIRED');
-      }
-      handle = lookup.handle;
+      const resolved = await resolveRequestIdToHandle(args.requestId);
+      if (resolved.errorResult) return resolved.errorResult;
+      handle = resolved.handle;
     }
     try {
       let row = await getRow(handle);
@@ -1208,6 +1188,36 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     }
   }
 
+  /**
+   * R07：按 requestId 查请求墓碑并解析为 handle（ShellAwait / ShellKill 共用）。
+   * missing 时允许本次调用内最多 3 次只读定位，间隔 100ms。
+   */
+  async function resolveRequestIdToHandle(requestId) {
+    let lookup = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      lookup = await store.lookupRequest(requestId).catch((e) => ({ kind: 'error', error: e }));
+      if (lookup && lookup.kind === 'found') break;
+      if (lookup && lookup.kind === 'expired') break;
+      if (attempt < 2) await new Promise((r) => { const t = setTimeout(r, 100); if (t.unref) t.unref(); });
+    }
+    if (!lookup || lookup.kind === 'missing' || lookup.kind === 'error') {
+      return {
+        errorResult: toErrorResult(
+          errWith('NOT_FOUND', `requestId ${requestId} not located`),
+          null,
+          {
+            requestId,
+            nextAction: buildNextAction({ kind: 'needs_operator', resubmitAllowed: false, hint: '请求键暂未定位：提交状态未确认，不得当作可安全重提；停止自动动作，交人工。' }),
+          },
+        ),
+      };
+    }
+    if (lookup.kind === 'expired') {
+      return { errorResult: buildConflictRequestResult(requestId, 'REQUEST_EXPIRED') };
+    }
+    return { handle: lookup.handle };
+  }
+
   // ───────────────────── kill ─────────────────────
 
   async function kill(args, context = {}) {
@@ -1234,7 +1244,12 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       return toErrorResult(e, typeof args.handle === 'string' ? args.handle : null);
     }
 
-    const handle = args.handle;
+    let handle = typeof args.handle === 'string' ? args.handle : null;
+    if (!handle && typeof args.requestId === 'string') {
+      const resolved = await resolveRequestIdToHandle(args.requestId);
+      if (resolved.errorResult) return resolved.errorResult;
+      handle = resolved.handle;
+    }
     let unsub = null;
     try {
       const outcome = await withHandleLock(handle, async () => {

@@ -188,10 +188,18 @@ function decodeShellAwaitArgs(raw) {
 
 // ───────────────────────── ShellKill ─────────────────────────
 
-/** 解码 ShellKill 参数。 */
+/** 解码 ShellKill 参数（R07 对称）：handle 与 requestId 必须且只能提供一个。 */
 function decodeShellKillArgs(raw) {
   if (!isPlainObject(raw)) throw invalid('ShellKill: args must be an object.');
-  return { handle: decodeHandle(raw.handle, 'ShellKill') };
+  const hasHandle = raw.handle !== undefined && raw.handle !== null;
+  const hasRequestId = raw.requestId !== undefined && raw.requestId !== null;
+  if (hasHandle === hasRequestId) {
+    throw invalid('ShellKill: provide exactly one of "handle" or "requestId".');
+  }
+  const decoded = {};
+  if (hasHandle) decoded.handle = decodeHandle(raw.handle, 'ShellKill');
+  if (hasRequestId) decoded.requestId = decodeOptionalRequestId(raw.requestId, 'ShellKill');
+  return decoded;
 }
 
 /**

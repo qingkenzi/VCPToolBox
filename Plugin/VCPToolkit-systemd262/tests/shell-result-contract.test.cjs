@@ -278,7 +278,8 @@ test('Shell prompt distinguishes task success, output completeness and recovery 
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'plugin-manifest.json'), 'utf8'));
   const description = manifest.capabilities.invocationCommands[0].description;
   assert.match(description, /requestId 可选/);
-  assert.match(description, /\[ShellRun \| ShellAwait\]/);
+  assert.match(description, /\[ShellRun \| ShellAwait \| ShellKill\]/);
+  assert.match(description, /ShellKill\(handle\|requestId\)/);
   assert.match(description, /task\.complete.*终态/);
   assert.match(description, /meta\.complete.*完整性/);
   assert.match(description, /字段缺失不等于 null/);

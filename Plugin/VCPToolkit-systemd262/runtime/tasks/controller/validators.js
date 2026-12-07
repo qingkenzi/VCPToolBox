@@ -68,8 +68,17 @@ function validateHandleArg(args) {
 
 function validateKillArg(args) {
   if (!isPlainObject(args)) throw errWith('INVALID_ARGUMENT', 'args must be an object');
-  if (typeof args.handle !== 'string' || args.handle.length === 0) {
+  const hasHandle = typeof args.handle === 'string' && args.handle.length > 0;
+  const hasRequestId = typeof args.requestId === 'string' && args.requestId.length > 0;
+  if (args.handle !== undefined && !hasHandle) {
     throw errWith('INVALID_ARGUMENT', 'field "handle" must be a non-empty string');
+  }
+  if (args.requestId !== undefined && !hasRequestId) {
+    throw errWith('INVALID_ARGUMENT', 'field "requestId" must be a non-empty string');
+  }
+  // R07 对称：handle 与 requestId 必须且只能提供一个（严格二选一）。
+  if (hasHandle === hasRequestId) {
+    throw errWith('INVALID_ARGUMENT', 'provide exactly one of "handle" or "requestId"');
   }
 }
 
