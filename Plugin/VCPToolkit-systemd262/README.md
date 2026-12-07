@@ -6,12 +6,15 @@
 
 ## 从这里开始
 
+- [设计不变量与架构决策索引（活宪法）](docs/ARCHITECTURE-INVARIANTS.md)
 - [配置与运行边界](docs/CONFIGURATION.md)
 - [宿主环境联动改动记录（HOST-CHANGES）](docs/HOST-CHANGES.md)
 - [验证与测试](docs/TESTING.md)
 - [交付清单、打包与迁移](docs/DELIVERY.md)
 - [本次源码整理记录（cleanup-001）](docs/CLEANUP-REPORT.md)
 - [原生文件与构建限制](native/README.md)
+- [框架协议原文](docs/protocol/README.md)
+- [旧工作区参考材料（44 篇，检索静音）](docs/reference/README.md)
 - [历史规格、验收材料与改名记录](docs/history/README.md)
 
 ## 目录

@@ -67,6 +67,8 @@
 - 插件备份排除 `state/`、`node_modules/`、`dist/`；解包后与整理前清单比较，0 差异。
 - 摘要文件：`/root/vcptoolkit-archive/cleanup-001/SHA256SUMS`。
 
+> **2026-12-07 现状说明**：`/root/vcptoolkit-archive/` 经本机实查已不存在，且未纳入 `2026-11-19` 插件全量备份包（`vcp-systemd262-full-20261119.tar.zst`）；早期未提取进插件的原件核心结论以 [框架协议.md](protocol/框架协议.md) 修订头与附录 D 为准，本轮提取的 44 篇 `docs/reference/` 参考文档已恢复并保留在仓内。
+
 ## 七、验证结果
 
 ### 整理前基线（P03）

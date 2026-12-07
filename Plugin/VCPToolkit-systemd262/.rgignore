@@ -1,2 +1,3 @@
-# 隔离冻结历史文档，避免 Search (rg) 检索噪音；不影响 check-delivery 与 test:contract
+# 隔离冻结历史文档与旧工作区参考材料，避免 Search (rg) 检索噪音；不影响 check-delivery 与 test:contract
 docs/history/
+docs/reference/
