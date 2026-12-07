@@ -224,10 +224,19 @@ function createConfiguredTaskController(config) {
     backend: createHelperBackend({ helperPath: policy.helperPath, limit: helperLimit, timeoutMs: 15000 }),
     ...(cursorSecret ? { cursorSecret } : {}),
   });
-  return createTaskController({
+  const controller = createTaskController({
     store, client, reader, policy,
     ...(tc.ids && typeof tc.ids === 'object' ? { ids: tc.ids } : {}),
   });
+  Object.defineProperty(controller, '_preflightTargets', {
+    value: Object.freeze({
+      dataDir,
+      helperReceiptDir: policy.helperReceiptDir,
+      helperPath: policy.helperPath,
+    }),
+    enumerable: false,
+  });
+  return controller;
 }
 
 function createToolkitInstance(options = {}) {
@@ -344,6 +353,15 @@ function buildServices(controller) {
     // 其余四工具完全不受影响。
     services.initialize = async () => {
       try {
+        if (controller && controller._preflightTargets) {
+          const { preflightShellEnv } = require(path.join(PLUGIN_DIR, 'Kernel', 'native-preflight.js'));
+          const envCheck = preflightShellEnv(controller._preflightTargets);
+          if (!envCheck.ok) {
+            const summary = envCheck.issues.map((i) => i.message).join(' | ');
+            console.error(`[VCPToolkit] Shell preflight failed: ${summary}`);
+            throw Object.assign(new Error(summary), { code: 'DEPENDENCY_UNAVAILABLE' });
+          }
+        }
         return await controller.initialize();
       } catch (e) {
         const raw = (e && e.message) ? String(e.message) : 'controller initialize failed';
@@ -612,11 +630,17 @@ function shutdown() {
   return p;
 }
 
+  const getRuntimeFingerprint = () => {
+    const { getRuntimeFingerprint: collect } = require(path.join(PLUGIN_DIR, 'Kernel', 'native-preflight.js'));
+    return collect(PLUGIN_DIR);
+  };
+
   return {
     initialize,
     processToolCall,
     shutdown,
     getShellGate: () => shellGateSnapshot(),
+    getRuntimeFingerprint,
     sessionState,
   };
 }
@@ -634,6 +658,7 @@ module.exports = {
   createConfiguredTaskController,
   buildBudgetLimits,
   BUDGET_DEFAULT,
-  // 测试/诊断用：Shell 能力门状态（不进协议结果）。
+  // 测试/诊断用：Shell 能力门状态与只读运行态版本指纹（不进协议结果）。
   getShellGate: defaultInstance.getShellGate,
+  getRuntimeFingerprint: defaultInstance.getRuntimeFingerprint,
 };

@@ -705,6 +705,17 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     if (initPromise) return initPromise;
     if (closing) return Promise.reject(errWith('RUNTIME_CLOSED', 'controller is shutting down'));
     initPromise = (async () => {
+      try {
+        fs.mkdirSync(policy.helperReceiptDir, { recursive: true, mode: 0o700 });
+        fs.accessSync(policy.helperReceiptDir, fs.constants.R_OK | fs.constants.W_OK);
+      } catch (dirErr) {
+        const code = (dirErr && typeof dirErr.code === 'string') ? dirErr.code : 'EIO';
+        throw errWith(
+          'DEPENDENCY_UNAVAILABLE',
+          `helperReceiptDir unavailable (${policy.helperReceiptDir}, ${code}). ` +
+          `Fix: mkdir -p -m 0700 "${policy.helperReceiptDir}" && chmod 0700 "${policy.helperReceiptDir}"`,
+        );
+      }
       await store.open();               // flock(EX) + SQLite（installId 核对在 store.open 内）
       bootId = readBootId();            // 读取 bootId
       await client.connect();           // 真实 system bus

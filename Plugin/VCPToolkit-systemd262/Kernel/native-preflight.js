@@ -220,4 +220,129 @@ function describeNativeFailure(failures, opts = {}) {
   }
 }
 
-module.exports = { probeNative, preflightNative, describeFailures, describeNativeFailure, classifyFailure, isAbiMismatch, firstLine };
+/**
+ * 冷启动物理环境自检（目录权限 + helper 二进制可执行位）。
+ * 仅在 Shell 服务 initialize 阶段调用（构造期零物理副作用，守住 R01-04）；
+ * 缺失目录先尝试 0700 建齐，仍失败或权限不足时 fail-fast 并给出明确修复命令。
+ * @param {{ dataDir?:string, helperReceiptDir?:string, helperPath?:string }} targets
+ * @returns {{ ok:boolean, issues:Array<{name:string, path:string, code:string, message:string, fix:string}> }}
+ */
+function preflightShellEnv(targets = {}) {
+  const fs = require('node:fs');
+  const issues = [];
+  const checkDir = (name, dirPath) => {
+    if (typeof dirPath !== 'string' || !dirPath) return;
+    try {
+      fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK);
+    } catch (e) {
+      const code = (e && typeof e.code === 'string') ? e.code : 'EIO';
+      const fix = `mkdir -p -m 0700 "${dirPath}" && chmod 0700 "${dirPath}"`;
+      issues.push({
+        name,
+        path: dirPath,
+        code,
+        message: `${name} (${dirPath}) is not writable (${code}). Fix: ${fix}`,
+        fix,
+      });
+    }
+  };
+  checkDir('taskController.dataDir', targets.dataDir);
+  checkDir('taskController.helperReceiptDir', targets.helperReceiptDir);
+  if (typeof targets.helperPath === 'string' && targets.helperPath) {
+    try {
+      const st = fs.statSync(targets.helperPath);
+      if (!st.isFile()) {
+        const fix = `Check taskController.helperPath points to executable file vcp-task-helper`;
+        issues.push({
+          name: 'taskController.helperPath',
+          path: targets.helperPath,
+          code: 'ENOTFILE',
+          message: `taskController.helperPath (${targets.helperPath}) is not a regular file. Fix: ${fix}`,
+          fix,
+        });
+      } else {
+        fs.accessSync(targets.helperPath, fs.constants.X_OK);
+      }
+    } catch (e) {
+      const code = (e && typeof e.code === 'string') ? e.code : 'EIO';
+      const fix = code === 'EACCES'
+        ? `chmod 0700 "${targets.helperPath}"`
+        : `Restore or rebuild native/vcp-task-helper (node native/build-helper.cjs) and ensure taskController.helperPath exists`;
+      issues.push({
+        name: 'taskController.helperPath',
+        path: targets.helperPath,
+        code,
+        message: `taskController.helperPath (${targets.helperPath}) unavailable (${code}). Fix: ${fix}`,
+        fix,
+      });
+    }
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+/**
+ * 采集只读运行态版本指纹（零子进程，供运维日志与交付对账使用，不进入模型面回执）。
+ * @param {string} pluginDir
+ */
+function getRuntimeFingerprint(pluginDir) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = pluginDir || path.resolve(__dirname, '..');
+  let version = 'unknown';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    if (pkg && typeof pkg.version === 'string') version = pkg.version;
+  } catch { /* ignore */ }
+  let gitCommit = 'unknown';
+  try {
+    let dir = root;
+    for (let i = 0; i < 6; i++) {
+      const gitEntry = path.join(dir, '.git');
+      if (fs.existsSync(gitEntry)) {
+        let gitDir = gitEntry;
+        if (fs.statSync(gitEntry).isFile()) {
+          const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(gitEntry, 'utf8'));
+          if (m) gitDir = path.resolve(dir, m[1].trim());
+        }
+        const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+        if (head.startsWith('ref:')) {
+          const refPath = head.slice(4).trim();
+          const refFile = path.join(gitDir, refPath);
+          if (fs.existsSync(refFile)) {
+            gitCommit = fs.readFileSync(refFile, 'utf8').trim().slice(0, 12);
+          } else {
+            const packed = path.join(gitDir, 'packed-refs');
+            if (fs.existsSync(packed)) {
+              const line = fs.readFileSync(packed, 'utf8').split('\n').find((l) => l.endsWith(' ' + refPath));
+              if (line) gitCommit = line.split(' ')[0].slice(0, 12);
+            }
+          }
+        } else if (/^[0-9a-f]{7,40}$/i.test(head)) {
+          gitCommit = head.slice(0, 12);
+        }
+        break;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch { /* ignore */ }
+  let helperSha256 = 'unknown';
+  try {
+    const sidecar = fs.readFileSync(path.join(root, 'native', 'vcp-task-helper.sha256'), 'utf8').trim();
+    const m = /^([0-9a-f]{64})\b/i.exec(sidecar);
+    if (m) helperSha256 = m[1].slice(0, 12);
+  } catch { /* ignore */ }
+  return Object.freeze({
+    name: 'VCPToolkit-systemd262',
+    version,
+    gitCommit,
+    helperSha256,
+    nodeVersion: process.version,
+    nodeAbi: String(process.versions.modules),
+    pluginDir: root,
+  });
+}
+
+module.exports = { probeNative, preflightNative, preflightShellEnv, getRuntimeFingerprint, describeFailures, describeNativeFailure, classifyFailure, isAbiMismatch, firstLine };
