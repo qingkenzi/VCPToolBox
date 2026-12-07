@@ -7,6 +7,9 @@
  *    缺失或旧 12 位采样值 → INVALID_ARGUMENT（写入前返回）。全文 hash 不同 → CONFLICT，
  *    目标零写入，且**禁止自动更新 hash 重试**。
  *  - edits 每项 oldText/newText 必须为 string；oldText 非空，newText 可空。
+ *  - edits 每项可选 `replaceAll`（严格布尔，缺省/false 保持 oldText 全局唯一）：
+ *    true 时对原文中所有**非重叠**匹配一次性替换（newText 包含 oldText 也不会二次替换/死循环）；
+ *    非布尔值、与 startAnchor/endAnchor 混传、命中 0 次均 INVALID_ARGUMENT 且零写入。
  *  - 每条编辑在原始规范文本上定位；第二次查找从首次位置+1开始（拒绝 `aaa`/`aa` 重叠）。
  *  - 保留正常 LF/CRLF 与 BOM；发现混合行尾或裸 CR 时拒绝本次编辑，不全文件归一化。
  *  - 发布与回读在同一变更队列临界区内完成；mutation 证据固定形态见协议。
@@ -25,6 +28,11 @@ const { decodeJsonContainer } = require('../runtime/decode.js');
 
 /** 完整 SHA-256 十六进制（允许大小写）。 */
 const FULL_SHA256_HEX = /^[0-9a-fA-F]{64}$/;
+
+/** 错误文案里的值描述：字符串带引号，其余按原值。 */
+function describeValue(value) {
+    return typeof value === 'string' ? JSON.stringify(value) : String(value);
+}
 
 // ---- 模型容错:把各种形态的入参归一成 { path, edits[], expectedHash } ----
 function prepareEditArguments(input) {
@@ -72,10 +80,19 @@ function validateEditInput(input) {
         }
         const hasOld = e.oldText !== undefined;
         const hasAnchor = e.startAnchor !== undefined || e.endAnchor !== undefined;
+        // replaceAll：严格布尔可选。非布尔值（字符串 "true"、数字 1 等）一律拒绝，不做真值转换。
+        if (e.replaceAll !== undefined && typeof e.replaceAll !== 'boolean') {
+            fail('INVALID_ARGUMENT',
+                `EditFile: edits[${i}].replaceAll must be a boolean (true/false); got ${describeValue(e.replaceAll)}. No changes were written.`);
+        }
         if (hasOld && hasAnchor) {
             fail('INVALID_ARGUMENT', `EditFile: edits[${i}] cannot combine oldText with startAnchor/endAnchor.`);
         }
         if (hasAnchor) {
+            if (e.replaceAll === true) {
+                fail('INVALID_ARGUMENT',
+                    `EditFile: edits[${i}] cannot combine replaceAll with startAnchor/endAnchor; replaceAll only applies to oldText. No changes were written.`);
+            }
             if (typeof e.startAnchor !== 'string' || e.startAnchor.length === 0) {
                 fail('INVALID_ARGUMENT', `EditFile: edits[${i}].startAnchor must be a non-empty string.`);
             }
@@ -153,6 +170,7 @@ function applyEdits(normalizedContent, edits, path) {
             kind: 'exact',
             oldText: normalizeToLF(e.oldText),
             newText: normalizeToLF(e.newText),
+            replaceAll: e.replaceAll === true,
         };
     });
     for (let i = 0; i < nEdits.length; i++) {
@@ -164,7 +182,7 @@ function applyEdits(normalizedContent, edits, path) {
             fail('INVALID_ARGUMENT', `EditFile: edits[${i}].oldText must not be empty in ${path}.`);
         }
     }
-    const matches = nEdits.map((e, i) => {
+    const matches = nEdits.flatMap((e, i) => {
         if (e.kind === 'anchor') {
             const startFirst = normalizedContent.indexOf(e.startAnchor);
             if (startFirst === -1) {
@@ -192,6 +210,7 @@ function applyEdits(normalizedContent, edits, path) {
                 index: startFirst,
                 length: (endFirst + e.endAnchor.length) - startFirst,
                 newText: e.newText,
+                editIndex: i,
             };
         }
         const first = normalizedContent.indexOf(e.oldText);
@@ -199,13 +218,24 @@ function applyEdits(normalizedContent, edits, path) {
             fail('INVALID_ARGUMENT',
                 `EditFile: could not find edits[${i}] in ${path}. oldText must match exactly (whitespace and newlines included).`);
         }
+        if (e.replaceAll === true) {
+            // 所有匹配区间在替换前一次性固定（非重叠：下一次从 idx + oldText.length 起找），
+            // 随后从后往前替换；故 newText 包含 oldText 也不会二次替换或死循环。
+            const ranges = [];
+            let idx = first;
+            while (idx !== -1) {
+                ranges.push({ index: idx, length: e.oldText.length, newText: e.newText, editIndex: i });
+                idx = normalizedContent.indexOf(e.oldText, idx + e.oldText.length);
+            }
+            return ranges;
+        }
         // 第二次查找从首次位置+1开始：拒绝 `aaa` 中 `aa` 这类重叠重复匹配。
         const second = normalizedContent.indexOf(e.oldText, first + 1);
         if (second !== -1) {
             fail('INVALID_ARGUMENT',
-                `EditFile: edits[${i}] matches more than once (including overlapping matches) in ${path}; it must be unique. Add context to make it unique.`);
+                `EditFile: edits[${i}] matches more than once (including overlapping matches) in ${path}; it must be unique. Add context to make it unique, or pass replaceAll: true.`);
         }
-        return { index: first, length: e.oldText.length, newText: e.newText };
+        return { index: first, length: e.oldText.length, newText: e.newText, editIndex: i };
     });
     matches.sort((a, b) => a.index - b.index);
     for (let i = 1; i < matches.length; i++) {
@@ -213,7 +243,7 @@ function applyEdits(normalizedContent, edits, path) {
         const cur = matches[i];
         if (prev.index + prev.length > cur.index) {
             fail('INVALID_ARGUMENT',
-                `EditFile: edits[${i - 1}] and edits[${i}] overlap in ${path}. Merge them into one edit or target disjoint regions.`);
+                `EditFile: edits[${prev.editIndex}] and edits[${cur.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`);
         }
     }
     let result = normalizedContent;

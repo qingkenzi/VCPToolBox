@@ -24,7 +24,9 @@ function createSessionState() {
   const {
     recordFileHash,
     lookupFileHash,
-    recordFileConflict
+    recordFileConflict,
+    recordUnpinnedObservation,
+    lookupUnpinnedObservation
   } = fileHashStore;
 
   function buildErrorReceipt(tool, code, message, data = {}) {
@@ -71,11 +73,22 @@ function createSessionState() {
         if (!hasExplicitHash) {
           const cached = lookupFileHash(scopeKey, effectiveArgs.path, cwd);
           if (!cached) {
+            // 「提示语不说谎」：区分「从未读过该文件」与「该文件仅读过 unpinned 片段」。
+            const unpinnedOnly = Boolean(lookupUnpinnedObservation(scopeKey, effectiveArgs.path, cwd));
+            if (unpinnedOnly) {
+              return buildErrorReceipt(
+                'EditFile',
+                'HASH_STATE_MISSING',
+                '该文件只被读过未锁版本片段（unpinned），未获得可用于 CAS 的全文哈希；'
+                  + '请整文件 ReadFile（不带 offset/limit），或显式传 expectedHash。',
+                { path: effectiveArgs.path || '', reason: 'unpinned_only' }
+              );
+            }
             return buildErrorReceipt(
               'EditFile',
               'HASH_STATE_MISSING',
               '请先 ReadFile 读取该文件后再 EditFile。',
-              { path: effectiveArgs.path || '' }
+              { path: effectiveArgs.path || '', reason: 'never_read' }
             );
           }
           effectiveArgs = { ...effectiveArgs, expectedHash: cached.sha256 };
@@ -171,7 +184,9 @@ function createSessionState() {
       if (receipt.tool === 'EditFile' && receipt.error?.code === 'CONFLICT') {
         const targetPath = receipt.data?.path || requestArgs?.path;
         const conflictCount = recordFileConflict(scopeKey, targetPath, cwd);
-        return { conflictCount, unpinnedRead: false, unpinnedBatchPaths: null };
+        // CONFLICT 时若该路径此前只被读过 unpinned 片段，投影层需要给出对应提示（不伪造哈希）。
+        const unpinnedOnly = Boolean(lookupUnpinnedObservation(scopeKey, targetPath, cwd));
+        return { conflictCount, unpinnedRead: false, unpinnedBatchPaths: null, unpinnedOnly };
       }
       return { conflictCount: 0, unpinnedRead: false, unpinnedBatchPaths: null };
     }
@@ -181,23 +196,58 @@ function createSessionState() {
     const data = receipt.data;
     const tool = receipt.tool;
     if (tool === 'ReadFile') {
+      // 同一 fd 快照入账：ReadFile 的 baseHash 来自与正文同一份 buffer 的全文 SHA-256
+      // （tools/ReadFile.js 的单次 readBytesObservation，不二次打开文件）。
+      // 这里把每条实际拿到全文哈希的路径记入会话账本；requestedPath 同步入账，
+      // 使符号链接/相对路径两种写法都能命中同一个版本。
+      const recorded = new Set();
+      const recordReadHash = (rawPath, sha) => {
+        if (!rawPath || typeof sha !== 'string') return;
+        recordFileHash(scopeKey, rawPath, sha, 'ReadFile', cwd);
+        const norm = normalizeToolkitPath(rawPath, cwd);
+        if (norm) recorded.add(norm);
+      };
       if (data.batch === true) {
         if (data.hashes && typeof data.hashes === 'object') {
-          for (const [p, h] of Object.entries(data.hashes)) {
-            recordFileHash(scopeKey, p, h, 'ReadFile', cwd);
-          }
+          for (const [p, h] of Object.entries(data.hashes)) recordReadHash(p, h);
         }
         if (Array.isArray(data.files)) {
           for (const f of data.files) {
             if (f?.status === 'success' && f.baseHash) {
-              recordFileHash(scopeKey, f.path || f.requestedPath, f.baseHash, 'ReadFile', cwd);
+              recordReadHash(f.path || f.requestedPath, f.baseHash);
+              if (f.requestedPath) recordReadHash(f.requestedPath, f.baseHash);
             }
           }
         }
       } else if (data.baseHash) {
-        const targetPath = data.path || requestArgs?.path;
-        recordFileHash(scopeKey, targetPath, data.baseHash, 'ReadFile', cwd);
+        recordReadHash(data.path || requestArgs?.path, data.baseHash);
+        if (requestArgs?.path) recordReadHash(requestArgs.path, data.baseHash);
       }
+      // unpinned 对账：读取前按 offset>1 猜测的「未锁版本」候选，
+      // 凡本次已拿到全文哈希即视为已 pin（不标 unpinned）；只有确实无全文哈希的路径才保留。
+      let unpinnedRead = Boolean(hashContext.unpinnedRead);
+      let unpinnedBatchPaths = hashContext.unpinnedBatchPaths instanceof Set
+        ? hashContext.unpinnedBatchPaths
+        : null;
+      if (unpinnedBatchPaths) {
+        const remaining = new Set();
+        for (const normPath of unpinnedBatchPaths) {
+          if (recorded.has(normPath)) continue;
+          remaining.add(normPath);
+          recordUnpinnedObservation(scopeKey, normPath, cwd);
+        }
+        unpinnedBatchPaths = remaining.size > 0 ? remaining : null;
+      }
+      if (unpinnedRead) {
+        const targetPath = data.path || requestArgs?.path;
+        const norm = normalizeToolkitPath(targetPath, cwd);
+        if (norm && recorded.has(norm)) {
+          unpinnedRead = false;
+        } else {
+          recordUnpinnedObservation(scopeKey, targetPath, cwd);
+        }
+      }
+      return { conflictCount: 0, unpinnedRead, unpinnedBatchPaths, unpinnedOnly: false };
     } else if (tool === 'Search') {
       if (Array.isArray(data.evidence)) {
         for (const item of data.evidence) {
@@ -228,8 +278,9 @@ function createSessionState() {
     }
     return {
       conflictCount: 0,
-      unpinnedRead: Boolean(hashContext.unpinnedRead),
-      unpinnedBatchPaths: hashContext.unpinnedBatchPaths || null
+      unpinnedRead: false,
+      unpinnedBatchPaths: null,
+      unpinnedOnly: false
     };
   }
 
@@ -243,6 +294,8 @@ function createSessionState() {
     recordFileHash,
     lookupFileHash,
     recordFileConflict,
+    recordUnpinnedObservation,
+    lookupUnpinnedObservation,
     issueCursorAlias,
     resolveCursorAlias,
     issueHandleAlias,

@@ -514,8 +514,15 @@ async function processToolCall(args = {}, context = {}) {
   const maidName = (args && typeof args === 'object' && !Array.isArray(args) && typeof args.maid === 'string' && args.maid.trim())
     ? args.maid.trim()
     : undefined;
+  // 会话 cwd：隐式哈希账本与投影的路径归一化必须使用同一个基准（否则相对路径的
+  // batch 项在投影里对不上账本，unpinned 标记会漏报）。提前计算供两处共用。
+  const effectiveCwd = (context && typeof context.cwd === 'string' && context.cwd.trim())
+    ? context.cwd.trim()
+    : (configSnapshot && typeof configSnapshot.cwd === 'string' && configSnapshot.cwd.trim()
+      ? configSnapshot.cwd.trim()
+      : undefined);
   const finalizeHostResult = (hostResult, hashMeta) => (
-    isHostDirectCall ? attachHostProjection(hostResult, { hashMeta, maidName, sessionState }) : hostResult
+    isHostDirectCall ? attachHostProjection(hostResult, { hashMeta, maidName, sessionState, cwd: effectiveCwd }) : hostResult
   );
 
   // R08：入口时刻捕获单调期限（若宿主未提供）。不能等 initialize 后重给 120s。
@@ -548,11 +555,6 @@ async function processToolCall(args = {}, context = {}) {
   if (!isHostDirectCall) {
     return runtime.execute(args, context);
   }
-  const effectiveCwd = (context && typeof context.cwd === 'string' && context.cwd.trim())
-    ? context.cwd.trim()
-    : (configSnapshot && typeof configSnapshot.cwd === 'string' && configSnapshot.cwd.trim()
-      ? configSnapshot.cwd.trim()
-      : undefined);
   const prepared = sessionState.prepareInboundArgs(args, scopeKey, effectiveCwd);
   if (!prepared.ok) {
     return finalizeHostResult(toHostResult(prepared.errorReceipt));

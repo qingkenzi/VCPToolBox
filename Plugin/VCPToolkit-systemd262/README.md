@@ -82,10 +82,14 @@ npm run test:contract  # 冻结的阶段一合同，指向当前源码
 - **WriteFile / ReadFile 批量能力（2026-12-01 ~ 12-02 落地）**：
   - `WriteFile` 向后兼容支持 `files` 数组（或 JSON 字符串，1..50 项，禁止与单文件 `path`/`content` 混传），逐项复用原有变更队列、原子发布与写后回读验真；任一项失败立即 fail-fast 并返回已完成摘要。
   - `ReadFile` 向后兼容支持 `paths` 数组（或 JSON 字符串，1..20 项，禁止与 `path`/顶层 `expectedHash` 混传），共享单次正文预算顺序读取，单项失败不丢弃其余结果，预算耗尽后对其余项标记 `skipped (budget_exhausted)`。
+- **窗口读哈希入账与 EditFile replaceAll（2026-12-07 落地）**：
+  - `ReadFile` 的 `offset/limit` 窗口读与 `ranges` 同源：在**同一次打开的 fd** 上读尽同一份快照字节并派生全文 SHA-256，随 `data.baseHash` 静默入账（不二次打开文件，无 TOCTOU），因此常规窗口读即可省略 `expectedHash` 直接 `EditFile`；窗口读后文件被外部改动，`EditFile` 仍精确返回 `CONFLICT`。
+  - 仅当本次确实拿不到全文哈希（如 `paths` 批量中预算耗尽被跳过的窗口项）才保留 `unpinned: true`；此时 `EditFile` 的 `HASH_STATE_MISSING` 会区分「从未读过」与「只读过 unpinned 片段」，后者提示整文件 `ReadFile` 或显式传 `expectedHash`。
+  - `EditFile` 单条 edit 支持可选严格布尔 `replaceAll: true`：对原文所有非重叠匹配一次性替换（`newText` 包含 `oldText` 不递归、不死循环）；缺省/false 仍保持 `oldText` 全局唯一；非布尔值、与锚点混传、命中 0 次均 `INVALID_ARGUMENT` 且零写入。
 - **AI 视图降噪、令牌隐身与确定性收口（2026-12-01 ~ 12-02 落地，详见 [HOST-CHANGES](docs/HOST-CHANGES.md)）**：
   - **提示词瘦身与动态折叠**：`plugin-manifest.json` 拆分为常驻核心合同（Block 0）与 3 个 `threshold=0.35` 语义折叠块；宿主机常驻纯文本变量 `TVStxt/Toolkit262.txt` 同步精简。
   - **跨轮历史对齐与单行紧凑回执**：宿主 `toolExecutor.js` 固化单行紧凑 JSON `[header]` 加零转义 `[output]` 投影（并生成带 6000 字符头尾保护的 `vcpInfoPayload` 供 `streamHandler.js` / `nonStreamHandler.js` 写入历史汇总块，原始 `raw` 审计保持不可变）。按结构化判据省略默认成功态字段、`ReadFile` 文件系统属性与翻页回声、`Search` 默认 `backend` 为 `rg` 与全员已入账的空壳 `evidence[]`、批量满读占位项及空 `[output]` 块；同步消除 `ShellKill` 已确认终止的 `CANCELLED` 误报与分页态 `task.complete`/`meta.complete` 同名对撞，并为 `NOT_FOUND` 补齐近场恢复指引。
-  - **游标/句柄短别名与隐式 SHA-256 账本**：宿主维护 `cursorAliasStore`（`cur-<8hex>`）、`handleAliasStore`（活跃任务 `hnd-<8hex>`、终态读尽隐藏）与会话级 `fileHashState`（优先按 `x-vcp-session-id` 请求头隔离，缺失时回退启发式指纹），出站隐藏 64-hex 哈希与 `[FILE_HASH]`，入站自动还原/补全并在失效或未读时 fail-closed 返回 `CURSOR_EXPIRED` / `HANDLE_EXPIRED` / `HASH_STATE_MISSING`；`ReadFile(offset > 1)` 账本未命中时显式标出 `unpinned: true`。
+  - **游标/句柄短别名与隐式 SHA-256 账本**：宿主维护 `cursorAliasStore`（`cur-<8hex>`）、`handleAliasStore`（活跃任务 `hnd-<8hex>`、终态读尽隐藏）与会话级 `fileHashState`（优先按 `x-vcp-session-id` 请求头隔离，缺失时回退启发式指纹），出站隐藏 64-hex 哈希与 `[FILE_HASH]`，入站自动还原/补全并在失效或未读时 fail-closed 返回 `CURSOR_EXPIRED` / `HANDLE_EXPIRED` / `HASH_STATE_MISSING`；窗口读已由同一次 fd 快照入账全文哈希（不再标 `unpinned`），只有确实拿不到全文哈希的窗口项才标 `unpinned: true`。
   - **历史影子分支退役**：宿主侧移除 `ContinueReceipt` 旁路凭票及 `VCP_262_*` 开关矩阵；插件侧移除 `taskController.legacyShell` 过渡路径与 `VCPToolkitMapEnabled` 符号地图分支，Shell 门禁收敛为 `deterministic` / `gated` 二态。
 - 待上游合并 PR `#660` 后，宿主成功与失败两条链路均原生支持标准 `content` 数组；本插件后续可在插件自身封装零转义头体分离视图，无需在宿主维护私有特判。
 

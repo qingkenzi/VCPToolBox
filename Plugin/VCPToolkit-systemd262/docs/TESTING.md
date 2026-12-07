@@ -76,4 +76,8 @@ env -u R10 -u R10_SOURCE_DIR -u R10_ROOT \
   - `npm test`：**340 项通过，0 失败，0 跳过**（含 `tests/task-lock-native.test.cjs` 5 项 native 锁回归、`tests/config-assembly-passthrough.test.cjs` 2 项配置贯通、`tests/path-decoupling.test.cjs` 2 项路径解耦、`tests/toolkit-debt-cleanup.test.cjs` 5 项技术债静态护栏）。
   - `npm run test:contract`：**14 项通过，0 失败，0 跳过**。
   - `/tmp` 冷安装（排除 `node_modules/`、`state/`、私有 `config.env`，隔离 npm cache）：`npm install` 成功（54 packages），随后 `npm run check` / `npm test` / `npm run test:contract` 全部通过；`usocket@0.3.0` 作为 dbus-next 的 optional 依赖未安装，不影响安装与运行。
+- **2026-12-07 实测复核**（Node `v24.22.3` / ABI 137，窗口读同 fd 全文哈希入账 + unpinned 诚实化 + `EditFile` 可选 `replaceAll`）：
+  - `npm run check`：通过（26 项必备文件、元数据/配置键/native 哈希/文档链接及 117 个 JS/CJS + 5 个 JSON 语法全绿）。
+  - `npm test`：**381 项通过，0 失败，0 跳过**（新增 `tests/readfile-window-hash.test.cjs` 6 项：同一次 open 内派生全文 SHA-256、窗口读不标 `unpinned` 且省略 `expectedHash` 的 `EditFile` 一次成功、外部改动后仍 `CONFLICT`、从未读过 vs 只读过 unpinned 片段文案区分、unpinned 观察可升级、批量窗口读入账；新增 `tests/editfile-replaceall.test.cjs` 10 项：非重叠全量替换/`newText` 含 `oldText` 不递归、缺省与 `false` 多处命中拒、非布尔拒、与锚点混传拒、命中 0 次拒、重叠拒、CRLF 保持与宿主直连隐式哈希联动，均零写入）。
+  - `npm run test:contract`：**14 项通过，0 失败，0 跳过**。
 - **宿主侧联动回归**：与上游 PR `#660` 对应的宿主错误回执穿透单测位于宿主仓库 `tests/toolExecutorErrorResult.test.js`（另配套验证 `tests/approvalFeedbackPassthrough.test.js`、`tests/continueReceipt.test.js`、`tests/toolkit262ContentForAI.test.js`、`tests/toolBatchUpstreamProjection.test.js`、`tests/nativeToolLoop.test.js`）。

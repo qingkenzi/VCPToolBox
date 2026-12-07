@@ -57,7 +57,7 @@ function projectBatchFiles(nextData, { receipt, projectionOpts, normalizeToolkit
         delete nextItem.path;
       }
       if (unpinnedSet) {
-        const normItemPath = normalizeToolkitPath(item.path || item.requestedPath);
+        const normItemPath = normalizeToolkitPath(item.path || item.requestedPath, projectionOpts.cwd);
         if (normItemPath && unpinnedSet.has(normItemPath)) {
           nextItem.unpinned = true;
         }
@@ -76,7 +76,7 @@ function projectBatchFiles(nextData, { receipt, projectionOpts, normalizeToolkit
       continue;
     }
     if (unpinnedSet) {
-      const normItemPath = normalizeToolkitPath(item.path || item.requestedPath);
+      const normItemPath = normalizeToolkitPath(item.path || item.requestedPath, projectionOpts.cwd);
       if (normItemPath && unpinnedSet.has(normItemPath)) {
         restItem = { ...restItem, unpinned: true };
       }

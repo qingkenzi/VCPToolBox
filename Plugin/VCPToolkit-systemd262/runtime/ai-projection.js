@@ -147,6 +147,9 @@ function attachHostProjection(hostResult, options = {}) {
     conflictCount: hashMeta.conflictCount || 0,
     unpinnedRead: Boolean(hashMeta.unpinnedRead),
     unpinnedBatchPaths: hashMeta.unpinnedBatchPaths || null,
+    unpinnedOnly: Boolean(hashMeta.unpinnedOnly),
+    // 与隐式哈希账本同一路径归一化基准（会话 cwd）。
+    cwd: typeof options.cwd === 'string' ? options.cwd : undefined,
     sessionState
   });
   const vcpInfoPayload = buildProtocolV1SummaryPayload(contentForAI);

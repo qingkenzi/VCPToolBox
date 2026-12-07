@@ -11,6 +11,10 @@
  *  - 可选 `expectedHash`：带版本绑定续页；提供时先比较本次全文观察，匹配才交付窗口。
  *  - `data.path` 返回实际观察的规范路径；`data.baseHash` 为完整 SHA-256；
  *    输出 `[FILE_HASH: <sha256>]`（不再带 sample 声明）。
+ *  - 窗口读（offset/limit 与 paths 批量窗口）与 ranges 同源：在**同一次打开的 fd** 上读尽
+ *    同一份快照字节，并从同一份 buffer 派生全文 SHA-256，随结果以 `data.baseHash` 交付；
+ *    宿主隐式哈希账本据此入账（不二次打开文件，无 TOCTOU 窗口），故常规窗口读已 pin，
+ *    只有本次确实拿不到全文哈希时才可能保留 `unpinned: true`（绝不伪造哈希）。
  */
 const {
     formatSize,
@@ -130,6 +134,8 @@ async function readSingleFile(args, ctx = {}) {
     const absolutePath = resolveToCwd(p, cwd);
 
     // ── R02：一次读尽原始字节 + 完整 SHA-256（同源派生） ──
+    // 只开一次 fd：正文、行切分、导航与全文哈希全部来自这份快照；
+    // 窗口读不另开文件重算版本（避免二次打开引入 TOCTOU），也不跳过全文哈希。
     let obs;
     try {
         obs = await readBytesObservation(absolutePath, { signal: ctx.signal, maxFileBytes: ctx.maxFileBytes });

@@ -124,9 +124,14 @@ function buildRiskAlert(receipt, headerFields, projectionOpts) {
   }
   if (receipt.tool === 'EditFile' && headerFields.error?.code === 'CONFLICT') {
     const count = projectionOpts.conflictCount || 1;
-    return count >= 2
-      ? '【警告：同一路径已连续多次 CONFLICT，禁止原样重试 EditFile，必须先执行 ReadFile 刷新基准】\n'
-      : '【文件版本冲突：磁盘内容已被外部或 Shell 修改，请先调用 ReadFile 读取最新版本后再重审 edits】\n';
+    if (count >= 2) {
+      return '【警告：同一路径已连续多次 CONFLICT，禁止原样重试 EditFile，必须先执行 ReadFile 刷新基准】\n';
+    }
+    // 提示语不说谎：该路径此前只读过 unpinned 片段时，明确指引整文件重读或显式传 expectedHash。
+    if (projectionOpts.unpinnedOnly) {
+      return '【文件版本冲突：该文件只被读过未锁版本片段（unpinned）；请整文件 ReadFile，或显式传 expectedHash】\n';
+    }
+    return '【文件版本冲突：磁盘内容已被外部或 Shell 修改，请先调用 ReadFile 读取最新版本后再重审 edits】\n';
   }
   return '';
 }
