@@ -370,15 +370,39 @@ function createDbusAdapter(options = {}) {
 
   async function connectFactory() {
     const bus = dbus.systemBus();
-    const obj = await bus.getProxyObject(DBUS_NAME, DBUS_PATH);
-    const mgr = obj.getInterface(MGR_IFACE);
-    const props = obj.getInterface(PROPS_IFACE);
-    // 监听器阈值预置：Manager ProxyInterface 供 JobRemoved 订阅复用（见 subscribe 注释）
-    if (typeof mgr.setMaxListeners === 'function') {
-      mgr.setMaxListeners(JOB_REMOVED_MAX_LISTENERS);
+    const origDisconnect = (bus && typeof bus.disconnect === 'function') ? bus.disconnect.bind(bus) : null;
+    // dbus-next 的 bus.disconnect() 仅调用 stream.end() 做半关闭，对端未及时回 FIN 时
+    // 半开 Socket（readable:true, destroyed:false）会拖住 Node 事件循环导致测试/退出挂起。
+    const cleanDisconnect = () => {
+      try { if (origDisconnect) origDisconnect(); } catch { /* ignore */ }
+      const stream = bus && bus._connection && bus._connection.stream;
+      if (stream) {
+        try { if (typeof stream.destroy === 'function') stream.destroy(); } catch { /* ignore */ }
+        try { if (typeof stream.unref === 'function') stream.unref(); } catch { /* ignore */ }
+      }
+    };
+    let exportedBus = bus;
+    if (origDisconnect) {
+      try {
+        bus.disconnect = cleanDisconnect;
+      } catch {
+        exportedBus = { disconnect: cleanDisconnect };
+      }
     }
-    const manager = new SystemdManager({ bus, obj, mgr, props, timeoutMs });
-    return { bus, manager, obj };
+    try {
+      const obj = await bus.getProxyObject(DBUS_NAME, DBUS_PATH);
+      const mgr = obj.getInterface(MGR_IFACE);
+      const props = obj.getInterface(PROPS_IFACE);
+      // 监听器阈值预置：Manager ProxyInterface 供 JobRemoved 订阅复用（见 subscribe 注释）
+      if (typeof mgr.setMaxListeners === 'function') {
+        mgr.setMaxListeners(JOB_REMOVED_MAX_LISTENERS);
+      }
+      const manager = new SystemdManager({ bus, obj, mgr, props, timeoutMs });
+      return { bus: exportedBus, manager, obj };
+    } catch (err) {
+      cleanDisconnect();
+      throw err;
+    }
   }
 
   return { connectFactory, SystemdManager, escapeUnitName, unitObjectPath };

@@ -236,6 +236,12 @@ async function acquireExclusiveLock(dataDir, options = {}) {
         const done = () => {
           if (termTimer) { clearTimeout(termTimer); termTimer = null; }
           if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+          try { child.unref(); } catch { /* ignore */ }
+          for (const stream of [child.stdin, child.stdout, child.stderr]) {
+            if (!stream) continue;
+            try { if (typeof stream.destroy === 'function') stream.destroy(); } catch { /* ignore */ }
+            try { if (typeof stream.unref === 'function') stream.unref(); } catch { /* ignore */ }
+          }
           resolve();
         };
         child.once('exit', done);

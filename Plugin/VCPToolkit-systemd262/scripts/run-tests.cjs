@@ -23,7 +23,7 @@
  * 环境：
  *   VCP_TOOLKIT_NODE             期望 Node 24 可执行文件（缺省自动探测 PATH / 当前解释器）
  *   VCP_TOOLKIT_TEST_GLOB        默认测试 glob（缺省 tests 下的一层单测 + repair）
- *   VCP_TOOLKIT_TEST_CONCURRENCY 测试文件并发上限（正整数；缺省 min(4, availableParallelism)）
+ *   VCP_TOOLKIT_TEST_CONCURRENCY 测试文件并发上限（正整数；缺省 min(2, availableParallelism)）
  *
  * 注：注释里不写带星号斜杠的 glob 字面量，避免提前终止块注释。
  */
@@ -59,7 +59,7 @@ function resolveConcurrency() {
     if (Number.isInteger(n) && n >= 1) return n;
   }
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4;
-  return Math.max(1, Math.min(4, cpus));
+  return Math.max(1, Math.min(2, cpus));
 }
 
 /** 读取一个 node 可执行文件的 major 版本；不可执行/非 Node 返回 null。 */

@@ -278,3 +278,67 @@ test('Wave 4: VCPToolkit.js -> controller.js -> spec.js 全量配置键贯通实
   assert.ok(stopArgv.includes(receiptDir), 'ExecStopPost argv must include helperReceiptDir');
   assert.ok(stopArgv.includes('inst-asm-01'), 'ExecStopPost argv must include installId');
 });
+
+test('P0 Shell 输出窗口对齐 budget.maxBytes：更紧预算自动收敛 readMaxBytes 并关闭字节尾余，未配置/显式覆盖保持原语义', () => {
+  const osMod = require('node:os');
+  const pathMod = require('node:path');
+  const fsMod = require('node:fs');
+  const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'vcp-shell-budget-'));
+  const pluginDir = pathMod.dirname(TOOLKIT_PATH);
+  const controllerPath = require.resolve(pathMod.join(pluginDir, 'runtime', 'tasks', 'controller.js'));
+  const origController = require.cache[controllerPath];
+  const capturedPolicies = [];
+
+  require.cache[controllerPath] = {
+    id: controllerPath,
+    filename: controllerPath,
+    loaded: true,
+    exports: {
+      createTaskController(opts) {
+        capturedPolicies.push(opts.policy);
+        return { initialize: async () => {}, shutdown: async () => {}, beginShutdown: () => {} };
+      },
+    },
+  };
+
+  try {
+    const { createConfiguredTaskController } = require(TOOLKIT_PATH);
+    const baseCfg = {
+      'taskController.enabled': true,
+      'taskController.installId': 'inst-budget-align',
+      'taskController.dataDir': pathMod.join(tmpDir, 'tasks'),
+      'taskController.helperPath': pathMod.join(tmpDir, 'helper'),
+      'taskController.helperReceiptDir': pathMod.join(tmpDir, 'receipts'),
+    };
+
+    // 1. VCP 5600B：自动收敛 readMaxBytes=5600 且 readTailSlackBytes=0
+    createConfiguredTaskController({ ...baseCfg, 'budget.maxBytes': '5600' });
+    assert.equal(capturedPolicies[0].readMaxBytes, 5600);
+    assert.equal(capturedPolicies[0].readTailSlackBytes, 0);
+
+    // 2. DSH 7400B：自动收敛 readMaxBytes=7400 且 readTailSlackBytes=0
+    createConfiguredTaskController({ ...baseCfg, 'budget.maxBytes': 7400 });
+    assert.equal(capturedPolicies[1].readMaxBytes, 7400);
+    assert.equal(capturedPolicies[1].readTailSlackBytes, 0);
+
+    // 3. 未配置或 >= 12288：不覆写 policy.readMaxBytes（保持 DEFAULTS=12288）
+    createConfiguredTaskController({ ...baseCfg });
+    assert.equal(capturedPolicies[2].readMaxBytes, undefined);
+    assert.equal(capturedPolicies[2].readTailSlackBytes, undefined);
+    createConfiguredTaskController({ ...baseCfg, 'budget.maxBytes': 16384 });
+    assert.equal(capturedPolicies[3].readMaxBytes, undefined);
+
+    // 4. 显式传入 taskController.policy.readMaxBytes 时不覆盖
+    createConfiguredTaskController({
+      ...baseCfg,
+      'budget.maxBytes': 5600,
+      taskController: { policy: { readMaxBytes: 9000, readTailSlackBytes: 128 } },
+    });
+    assert.equal(capturedPolicies[4].readMaxBytes, 9000);
+    assert.equal(capturedPolicies[4].readTailSlackBytes, 128);
+  } finally {
+    if (origController) require.cache[controllerPath] = origController;
+    else delete require.cache[controllerPath];
+    fsMod.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

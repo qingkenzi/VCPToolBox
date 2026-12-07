@@ -200,6 +200,18 @@ function createConfiguredTaskController(config) {
     const n = Number(v);
     policy[k] = Number.isFinite(n) ? n : v; // 非数字原样传入，由下游或 spec.js 校验/拒绝
   }
+  // P0（Shell 输出窗口对齐 budget.maxBytes）：当宿主显式配置了更紧的 budget.maxBytes
+  // （如 VCP 5600B 对齐 6000 字符汇总线、DSH 7400B 对齐 8192 裁剪线）且未显式覆盖
+  // policy.readMaxBytes 时，自动收敛 Shell 单窗字节上限并关闭字节尾余宽容，防止外层腰斩。
+  if (policy.readMaxBytes === undefined) {
+    const flatBudget = (config && typeof config === 'object') ? config['budget.maxBytes'] : undefined;
+    const nestedBudget = (config && config.budget && typeof config.budget === 'object') ? config.budget.maxBytes : undefined;
+    const configuredBytes = parseByteSize(flatBudget !== undefined ? flatBudget : nestedBudget);
+    if (configuredBytes !== null && configuredBytes >= 1024 && configuredBytes < 12288) {
+      policy.readMaxBytes = configuredBytes;
+      if (policy.readTailSlackBytes === undefined) policy.readTailSlackBytes = 0;
+    }
+  }
   const dataDir = resolveP(req('dataDir'));
   const cursorSecret = (typeof tc.cursorSecret === 'string' && tc.cursorSecret) ? tc.cursorSecret : undefined;
   if (cursorSecret) policy.cursorSecret = cursorSecret;
