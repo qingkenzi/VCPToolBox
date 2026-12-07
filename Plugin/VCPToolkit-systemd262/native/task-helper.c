@@ -81,6 +81,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1559,6 +1560,7 @@ static int parse_lock_args(int argc, char **argv, const char **path_out)
 static int run_lock(int argc, char **argv)
 {
         const char *path = NULL;
+        const pid_t orig_ppid = getppid();
         struct sigaction sa;
         struct pollfd pfd;
         int fd, rc;
@@ -1603,6 +1605,12 @@ static int run_lock(int argc, char **argv)
                 return RC_WRITE;
         }
 
+        /* 防孤儿兜底：父进程退出时由内核直发 SIGTERM，并立即复核 ppid 消除设置前竞态。 */
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0)
+                warnx("lock: prctl(PR_SET_PDEATHSIG) failed: %s", strerror(errno));
+        if (getppid() != orig_ppid)
+                lock_stop = 1;
+
         pfd.fd = STDIN_FILENO;
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -1617,8 +1625,11 @@ static int run_lock(int argc, char **argv)
                         warnx("lock: poll stdin failed: %s", strerror(errno));
                         break;
                 }
-                if (pr == 0)
+                if (pr == 0) {
+                        if (getppid() != orig_ppid)
+                                break;
                         continue;
+                }
                 if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
                         n = read(STDIN_FILENO, buf, sizeof(buf));
                         if (n == 0)

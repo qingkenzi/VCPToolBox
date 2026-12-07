@@ -149,3 +149,48 @@ test('store.js 调用契约：open 持锁、第二 store STORE_LOCKED、close �
   await s2.open();
   await s2.close();
 });
+
+test('PR_SET_PDEATHSIG：stdin 写端未关时父进程退出，helper 仍自动退出并释锁', async (t) => {
+  const dir = tempDir(t);
+  const lockPath = path.join(dir, 'store.lock');
+  const parentCode = `
+    const { spawn } = require('node:child_process');
+    const h = spawn(process.argv[1], ['lock', '--path', process.argv[2]], { stdio: [0, 'pipe', 'pipe'] });
+    let out = '';
+    h.stdout.setEncoding('utf8');
+    h.stdout.on('data', (d) => {
+      out += d;
+      if (out.includes('LOCKED\\n')) {
+        process.stdout.write('HELPER ' + h.pid + '\\n');
+        process.exit(0);
+      }
+    });
+    h.once('exit', (code) => { if (!out.includes('LOCKED\\n')) process.exit(code || 1); });
+  `;
+  const parent = spawn(process.execPath, ['-e', parentCode, HELPER, lockPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+  parent.stdin.on('error', () => {});
+  let parentOut = '';
+  let parentErr = '';
+  parent.stdout.setEncoding('utf8');
+  parent.stderr.setEncoding('utf8');
+  parent.stdout.on('data', (d) => { parentOut += d; });
+  parent.stderr.on('data', (d) => { parentErr += d; });
+  t.after(() => {
+    try { parent.stdin.destroy(); } catch { /* ignore */ }
+    try { parent.kill('SIGKILL'); } catch { /* ignore */ }
+  });
+
+  await new Promise((resolve) => parent.once('exit', resolve));
+  const m = /HELPER (\d+)/.exec(parentOut);
+  assert.ok(m, `未获取到 helper PID（stdout=${parentOut}, stderr=${parentErr}）`);
+  const helperPid = Number(m[1]);
+
+  // parent.stdin 仍保持打开（未发 EOF），验证 helper 仅靠 PR_SET_PDEATHSIG 退出并释锁。
+  await waitFor(() => {
+    try { process.kill(helperPid, 0); return false; } catch (err) { return err.code === 'ESRCH'; }
+  }, { timeoutMs: 5000, intervalMs: 50, label: 'stdin 未关时 helper 因 PDEATHSIG 退出' });
+
+  const h = await acquireExclusiveLock(dir, { helperPath: HELPER });
+  await h.release();
+  parent.stdin.destroy();
+});
