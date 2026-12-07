@@ -53,7 +53,7 @@ const { buildTransientSpec, toBusProperties } = require('./spec.js');
 const { reduceTask } = require('./reducer.js');
 const { parseReceiptBytes, identityOf, toEvidence } = require('./receipt.js');
 const { decodeCursor } = require('./cursor.js');
-const { validateRequestId, generateAutoRequestId, requestFingerprint } = require('./request.js');
+const { validateRequestId, generateAutoRequestId, requestFingerprint, sessionScopeHash } = require('./request.js');
 const { createCallBudget } = require('../deadline.js');
 const { getDbusCallStats, setDbusCounterEnabled } = require('./systemd-dbus.js');
 const { createWatchLoop } = require('./watch-loop.js');
@@ -790,6 +790,9 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     } catch (e) {
       return toErrorResult(e);
     }
+    // R07 会话隔离：请求键的会话作用域键（宿主 sessionKey 的 SHA-256；无会话时为 null）。
+    // 同时用于写入账本与后续 ShellAwait/ShellKill 的 requestId 定位，防止跨会话命中/误杀。
+    const requestSessionKey = sessionScopeHash(context && context.sessionKey);
 
     let unsub = null;
     let intentCreated = false; // 意图是否已提交（决定错误结果能否携带 handle 续查）
@@ -845,14 +848,19 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           request_id: requestId,
           request_fingerprint: fingerprint,
           request_fingerprint_version: LIMITS.REQUEST_FINGERPRINT_VERSION,
+          request_session_key: requestSessionKey,
         }, reservation);
       } catch (e) {
-        // 内部码 REQUEST_CONFLICT / REQUEST_EXPIRED → 公开 CONFLICT（不新增公开码）
+        // 内部码 REQUEST_CONFLICT / REQUEST_EXPIRED / REQUEST_SCOPE_CONFLICT → 公开 CONFLICT（不新增公开码）
+        if (e && e.code === 'REQUEST_SCOPE_CONFLICT') {
+          // 跨会话撞键：未创建任何任务，引导改用新 requestId（不泄漏他会话 handle）。
+          return buildConflictRequestResult(requestId, 'REQUEST_SCOPE_CONFLICT');
+        }
         if (e && (e.code === 'REQUEST_CONFLICT' || e.code === 'REQUEST_EXPIRED')) {
           let existing = null;
           if (e.code === 'REQUEST_CONFLICT' && typeof store.lookupRequest === 'function') {
             try {
-              const found = await store.lookupRequest(requestId);
+              const found = await store.lookupRequest(requestId, { sessionKey: requestSessionKey });
               if (found && found.kind === 'found') {
                 existing = {
                   handle: found.handle || (found.task && found.task.handle) || null,
@@ -1113,7 +1121,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     }
     const timeoutS = Number.isSafeInteger(args.timeout) ? args.timeout : (quiet ? maxAwaitTimeoutS : defaultAwaitTimeoutS);
     if (!handle && typeof args.requestId === 'string') {
-      const resolved = await resolveRequestIdToHandle(args.requestId);
+      const resolved = await resolveRequestIdToHandle(args.requestId, context);
       if (resolved.errorResult) return resolved.errorResult;
       handle = resolved.handle;
     }
@@ -1191,11 +1199,14 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   /**
    * R07：按 requestId 查请求墓碑并解析为 handle（ShellAwait / ShellKill 共用）。
    * missing 时允许本次调用内最多 3 次只读定位，间隔 100ms。
+   * 会话隔离：sessionKey（sessionScopeHash 结果）限定查询作用域；跨会话墓碑视为 missing，
+   * 不返回 handle、不触发 Stop。未命中仅表“本会话内未定位”，不推断任务未运行。
    */
-  async function resolveRequestIdToHandle(requestId) {
+  async function resolveRequestIdToHandle(requestId, context) {
+    const sessionKey = sessionScopeHash(context && context.sessionKey);
     let lookup = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      lookup = await store.lookupRequest(requestId).catch((e) => ({ kind: 'error', error: e }));
+      lookup = await store.lookupRequest(requestId, { sessionKey }).catch((e) => ({ kind: 'error', error: e }));
       if (lookup && lookup.kind === 'found') break;
       if (lookup && lookup.kind === 'expired') break;
       if (attempt < 2) await new Promise((r) => { const t = setTimeout(r, 100); if (t.unref) t.unref(); });
@@ -1207,7 +1218,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           null,
           {
             requestId,
-            nextAction: buildNextAction({ kind: 'needs_operator', resubmitAllowed: false, hint: '请求键暂未定位：提交状态未确认，不得当作可安全重提；停止自动动作，交人工。' }),
+            nextAction: buildNextAction({ kind: 'needs_operator', resubmitAllowed: false, hint: '请求键在本会话内暂未定位：提交状态未确认，不得当作可安全重提；停止自动动作，交人工。' }),
           },
         ),
       };
@@ -1246,7 +1257,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
 
     let handle = typeof args.handle === 'string' ? args.handle : null;
     if (!handle && typeof args.requestId === 'string') {
-      const resolved = await resolveRequestIdToHandle(args.requestId);
+      const resolved = await resolveRequestIdToHandle(args.requestId, context);
       if (resolved.errorResult) return resolved.errorResult;
       handle = resolved.handle;
     }

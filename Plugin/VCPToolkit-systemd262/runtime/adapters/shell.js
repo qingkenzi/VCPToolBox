@@ -19,7 +19,8 @@
  *               quiet 严格 bool 或 "true"/"false"（decodeStrictBool），与 cursor 严格互斥、
  *               可与 tail 组合；quiet=true 且未显式给 timeout 时默认等待 90s（对齐
  *               控制器 maxAwaitTimeoutS 上限），仅静默等终态、不回吐中间日志。
- *  - ShellKill:  handle。
+ *  - ShellKill:  handle | requestId（严格二选一）；凭 requestId 定位时复用 ShellAwait 的
+ *               会话作用域请求账本路径，仅在本会话内解析，不跨会话命中/误杀。
  *  拒绝：小数、布尔/数字当字符串布尔（"1"/1/""）、空白、指数、Infinity/NaN、非安全整数；
  *  明确不做真值转换。
  */

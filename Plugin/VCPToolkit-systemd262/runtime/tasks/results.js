@@ -146,7 +146,7 @@ function mapControllerError(err) {
     case 'NOT_FOUND':
       return {
         code: 'INVALID_ARGUMENT',
-        message: `handle 不对应已登记任务（不据此推断任务未运行）：${raw}`,
+        message: `handle/requestId 不对应本会话已登记任务（不据此推断任务未运行）：${raw}`,
         retryable: false,
       };
     case 'ABORTED':

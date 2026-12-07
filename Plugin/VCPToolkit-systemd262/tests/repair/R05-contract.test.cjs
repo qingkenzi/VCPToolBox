@@ -37,7 +37,7 @@ function rawDb(dir) {
   return new Database(path.join(dir, 'tasks.db'), { readonly: true });
 }
 
-bounded('R05-01 含数据的 v1 临时库→v2：老数据保留、新列缺省正确、版本一致、迁移仅一次、无伪造', async () => {
+bounded('R05-01 含数据的 v1 临时库→当前版本：老数据保留、新列缺省正确、版本一致、迁移仅一次、无伪造', async () => {
   const dir = tmp();
   try {
     // 手工建 v1 库并塞一条任务
@@ -60,15 +60,15 @@ bounded('R05-01 含数据的 v1 临时库→v2：老数据保留、新列缺省�
     assert.equal(t.task.stop_request_id, null, '不得伪造历史 requestId');
     assert.equal(t.task.stop_ack_at, null, '不得伪造历史 ack');
     const stats = await store.stats();
-    assert.equal(stats.schemaVersion, 2);
+    assert.equal(stats.schemaVersion, 3);
     await store.close();
 
     const db = rawDb(dir);
-    assert.equal(Number(db.pragma('user_version', { simple: true })), 2);
+    assert.equal(Number(db.pragma('user_version', { simple: true })), 3);
     // 重复打开不重复迁移（幂等）
     db.close();
     const store2 = await openStore(dir);
-    assert.equal((await store2.stats()).schemaVersion, 2);
+    assert.equal((await store2.stats()).schemaVersion, 3);
     await store2.close();
   } finally { rm(dir); }
 });

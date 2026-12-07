@@ -201,11 +201,11 @@ bounded('R10-03 短任务/日志分页/真实宿主超时：handle 可恢复，�
 });
 
 // ───────────────────────── R10-04 ─────────────────────────
-bounded('R10-04 schema v2 升级 + 备份/回退演练：备份一致；旧程序拒开 v2；不直接恢复旧库丢活任务', async () => {
+bounded('R10-04 schema 升级（v3）+ 备份/回退演练：备份一致；旧程序拒开新版库；不直接恢复旧库丢活任务', async () => {
   const ev = [];
   const Database = require(path.join(WORK, 'node_modules', 'better-sqlite3'));
   const dbFile = path.join(DATA_DIR, 'tasks.db');
-  assert.ok(fs.existsSync(dbFile), '真实 v2 库应存在');
+  assert.ok(fs.existsSync(dbFile), '真实当前版本库应存在');
   const backupFile = path.join(EVIDENCE, 'tasks.backup.db');
   {
     const db = new Database(dbFile);
@@ -221,11 +221,11 @@ bounded('R10-04 schema v2 升级 + 备份/回退演练：备份一致；旧程�
     const hasReq = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='task_requests'").get();
     ev.push({ case: 'backup', userVersion: v, hasStopDispatch: cols.includes('stop_dispatch_state'), hasRequestTable: !!hasReq });
     db.close();
-    assert.equal(v, 2);
+    assert.equal(v, 3);
     assert.ok(cols.includes('stop_dispatch_state'));
     assert.ok(hasReq);
   }
-  // 旧程序（baseline，SCHEMA_VERSION=1）拒开 v2
+  // 旧程序（baseline，SCHEMA_VERSION=1）拒开新版库
   // 旧程序对照：使用环境变量指定的 baseline 目录；未提供时**仍写出本测试证据**，不静默丢档。
   if (!process.env.R10_BASELINE_DIR) {
     ev.push({ case: 'old-program', refusedCode: 'SKIPPED_NO_BASELINE' });
@@ -234,7 +234,7 @@ bounded('R10-04 schema v2 升级 + 备份/回退演练：备份一致；旧程�
     return;
   }
   const baselineStore = require(path.join(process.env.R10_BASELINE_DIR, 'runtime', 'tasks', 'schema.js')).SCHEMA_VERSION;
-  // 先探测“旧程序”真实 schema 版本：只有严格 v1 才能验证“拒开 v2”。
+  // 先探测“旧程序”真实 schema 版本：只有严格 v1 才能验证“拒开新版库”。
   if (baselineStore !== 1) {
     ev.push({ case: 'old-program', refusedCode: 'SKIPPED_BASELINE_NOT_V1', baselineSchemaVersion: baselineStore });
     ev.push({ case: 'rollback-policy', note: '先冻结受理→维护者交接→版本兼容评估→优先前滚；禁止直接恢复旧快照丢活任务' });
@@ -249,7 +249,7 @@ bounded('R10-04 schema v2 升级 + 备份/回退演练：备份一致；旧程�
   try { await oldStore.open(); } catch (e) { refused = e && e.code; }
   await oldStore.close().catch(() => {});
   ev.push({ case: 'old-program', refusedCode: refused });
-  assert.equal(refused, 'SCHEMA_TOO_NEW', '旧程序必须拒绝打开 v2（不得静默降级）');
+  assert.equal(refused, 'SCHEMA_TOO_NEW', '旧程序必须拒绝打开更新版本库（不得静默降级）');
   ev.push({ case: 'rollback-policy', note: '先冻结受理→维护者交接→版本兼容评估→优先前滚；禁止直接恢复旧快照丢活任务' });
   save('R10-04.json', ev);
 });

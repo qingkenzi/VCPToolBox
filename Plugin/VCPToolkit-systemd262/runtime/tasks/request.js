@@ -4,6 +4,7 @@
  *
  * 纯函数：不 I/O、不连总线、不读配置。
  *  - validateRequestId：非空字符串，^[A-Za-z0-9._:-]{1,128}$。
+ *  - sessionScopeHash：把宿主 sessionKey 单向哈希成请求账本的会话作用域键（不落库原值）。
  *  - requestFingerprint(spec)：对固定数组的 JSON 做 SHA-256。
  *    资源值来自**已经通过 buildTransientSpec 校验的 properties Map**（唯一真实来源）。
  *    不包含随机 handle/unit、时间、cursor、前台 timeout、background、整个环境或凭证。
@@ -55,4 +56,18 @@ function requestFingerprint(spec) {
   return crypto.createHash('sha256').update(JSON.stringify(tuple)).digest('hex');
 }
 
-module.exports = { validateRequestId, generateAutoRequestId, requestFingerprint, REQUEST_ID_RE };
+/**
+ * 会话作用域键（R07 会话隔离）：把宿主 `context.sessionKey` 单向哈希后写入请求账本。
+ * - 空/非字符串 → null（无作用域：stdio/测试/旧宿主调用保持全局可见，向后兼容）。
+ * - 哈希而非明文：账本不持久保存宿主会话标识原值（§5 不存宿主环境）。
+ * @param {unknown} sessionKey
+ * @returns {string|null} 64hex 或 null
+ */
+function sessionScopeHash(sessionKey) {
+  if (typeof sessionKey !== 'string') return null;
+  const trimmed = sessionKey.trim();
+  if (!trimmed) return null;
+  return crypto.createHash('sha256').update(trimmed).digest('hex');
+}
+
+module.exports = { validateRequestId, generateAutoRequestId, requestFingerprint, sessionScopeHash, REQUEST_ID_RE };

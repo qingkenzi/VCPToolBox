@@ -252,6 +252,11 @@ function createRuntime({ registry, services = {}, config = {} } = {}) {
     if (hostContext && Number.isFinite(hostContext.deadlineMonotonicMs)) {
       context.deadlineMonotonicMs = hostContext.deadlineMonotonicMs;
     }
+    // R07 会话隔离：只从可信 hostContext 转发 sessionKey（raw args 不得携带），
+    // 供任务控制器把请求键限定在本会话作用域内（ShellAwait/ShellKill 共用）。
+    if (hostContext && typeof hostContext.sessionKey === 'string' && hostContext.sessionKey.trim().length > 0) {
+      context.sessionKey = hostContext.sessionKey;
+    }
     return context;
   }
 

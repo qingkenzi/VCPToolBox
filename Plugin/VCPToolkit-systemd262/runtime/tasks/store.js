@@ -301,11 +301,14 @@ function createTaskStore(options = {}) {
     },
 
     /**
-     * 请求键查找（R05）：{kind:'missing'|'found'|'expired', handle?, task?}。
+     * 请求键查找（R05/R07）：{kind:'missing'|'found'|'expired', handle?, task?}。
      * @param {string} requestId
+     * @param {{sessionKey?: string|null}} [options] 会话作用域键（sessionScopeHash 结果）；
+     *        缺省/空值表示无会话作用域：只能查到无作用域（''）或历史（NULL）墓碑，
+     *        任何会话作用域墓碑均不可见。
      */
-    lookupRequest(requestId) {
-      return guarded(() => call('lookupRequest', { requestId }));
+    lookupRequest(requestId, { sessionKey = null } = {}) {
+      return guarded(() => call('lookupRequest', { requestId, sessionKey }));
     },
 
     /** 按 unit 读取任务（对账用）。 */

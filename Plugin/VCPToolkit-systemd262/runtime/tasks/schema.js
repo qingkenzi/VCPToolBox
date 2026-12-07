@@ -1,7 +1,7 @@
 'use strict';
 /**
  * runtime/tasks/schema.js
- * SQLite schema 定义与迁移（手册 §5 数据合同；R05：schema v2）。
+ * SQLite schema 定义与迁移（手册 §5 数据合同；R05：schema v2；R07：v3 会话作用域）。
  *
  * 约束（§5）：
  * - 至少包含 tasks / receipts / metadata / task_requests 表及指定字段。
@@ -9,10 +9,13 @@
  * - 数据目录 0700、文件 0600（由 store-worker 落地时强制）。
  *
  * R05：
- * - 版本只定义一处：从 dto.LIMITS.SCHEMA_VERSION 取（=2），避免双份事实源。
+ * - 版本只定义一处：从 dto.LIMITS.SCHEMA_VERSION 取（目前 =3），避免双份事实源。
  * - v2 新增 tasks 列（停止证明 / 恢复无进展）与 task_requests 请求账本。
  * - task_requests 刻意不设指向 tasks 的 FK/级联：任务过期删除后仍保留请求墓碑，
  *   防相同键重新启动命令。
+ * - v3（R07 会话隔离）：task_requests 新增 session_key（宿主 sessionKey 的 SHA-256，
+ *   非明文）。NULL 表历史/无作用域墓碑（跨会话可见，向后兼容）；非 NULL 时查询方
+ *   作用域不同则视为 missing，ShellAwait/ShellKill 均不得跨会话命中。
  */
 
 const { LIMITS, STOP_DISPATCH_STATE } = require('./dto.js');
@@ -95,10 +98,19 @@ CREATE TABLE IF NOT EXISTS task_requests (
 );
 `;
 
+/**
+ * v3 迁移（R07 会话隔离）：请求账本记录会话作用域键（SHA-256，不存明文）。
+ * NULL = 历史/无作用域墓碑（保持全局可见）；非 NULL 时仅同作用域可见。
+ */
+const MIGRATION_V3 = `
+ALTER TABLE task_requests ADD COLUMN session_key TEXT;
+`;
+
 /** 每个 schema 版本对应的迁移语句（按序执行，事务内）。 */
 const MIGRATIONS = Object.freeze({
   1: MIGRATION_V1,
   2: MIGRATION_V2,
+  3: MIGRATION_V3,
 });
 
 /** tasks 表列名白名单：用于 patch -> UPDATE 的安全映射，杜绝 SQL 注入。 */

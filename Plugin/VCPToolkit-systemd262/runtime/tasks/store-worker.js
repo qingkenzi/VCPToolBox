@@ -145,7 +145,7 @@ function prepareStatements() {
     deleteReceiptsFor: db.prepare('DELETE FROM receipts WHERE handle = ?'),
     // R05 v2 请求账本
     getRequest: db.prepare('SELECT * FROM task_requests WHERE install_id = ? AND request_id = ?'),
-    insertRequest: db.prepare('INSERT INTO task_requests(install_id, request_id, fingerprint_version, fingerprint, handle, created_at) VALUES (@install_id, @request_id, @fingerprint_version, @fingerprint, @handle, @created_at)'),
+    insertRequest: db.prepare('INSERT INTO task_requests(install_id, request_id, fingerprint_version, fingerprint, handle, created_at, session_key) VALUES (@install_id, @request_id, @fingerprint_version, @fingerprint, @handle, @created_at, @session_key)'),
     deleteRequest: db.prepare('DELETE FROM task_requests WHERE install_id = ? AND request_id = ?'),
   };
 }
@@ -306,6 +306,16 @@ const OPS = {
       if (hasKey) {
         const existing = statements.getRequest.get(installId, task.request_id);
         if (existing) {
+          // R07 会话隔离：不同会话作用域的墓碑互不可见，也不得被复用/覆盖（fail-closed）。
+          // session_key = NULL 为历史墓碑（旧库升级），保持既有全局语义；'' 表示无会话作用域的
+          // 调用方（如无 sessionKey 的宿主工具），与任何哈希作用域严格互斥。
+          const existingScope = existing.session_key ?? null;
+          const incomingScope = task.request_session_key ?? '';
+          if (existingScope !== null && existingScope !== incomingScope) {
+            const e = new Error(`Request ${task.request_id} belongs to another session scope.`);
+            e.code = 'REQUEST_SCOPE_CONFLICT';
+            throw e;
+          }
           if (existing.fingerprint !== task.request_fingerprint) {
             // 乙方案：原任务已被 expireConfirmed 清理 → 墓碑失效，允许换指纹重建（同事务内删旧墓碑）。
             // 原任务仍存活 → 保持 fail-closed，抛 REQUEST_CONFLICT（R05-05 锁定该语义）。
@@ -387,6 +397,7 @@ const OPS = {
           fingerprint: task.request_fingerprint,
           handle: task.handle,
           created_at: task.created_at,
+          session_key: task.request_session_key ?? '',
         });
       }
       return { created: true, task: getTaskRow(task.handle) };
@@ -395,13 +406,21 @@ const OPS = {
   },
 
   /**
-   * 请求键查找（R05）：{kind:'missing'|'found'|'expired', handle?, task?}。
-   * missing = 无墓碑；found = 有墓碑且有 task；expired = 有墓碑但 task 已过期删除。
+   * 请求键查找（R05/R07）：{kind:'missing'|'found'|'expired', handle?, task?}。
+   * missing = 无墓碑（或仅存在于其他会话作用域）；found = 有墓碑且有 task；expired = 有墓碑但 task 已过期删除。
+   * R07 会话隔离：payload.sessionKey 非空时，墓碑 session_key 必须与之相等；不相等一律 missing，
+   * 不泄露 handle/task，也不得据此停止或误杀其他会话的任务。
+   * 缺省（无 sessionKey）按 '' 处理：只能命中 '' 或无作用域墓碑，不得到达任何会话作用域任务。
+   * session_key = NULL（旧库升级的历史墓碑）保持全局可见，向后兼容（重启恢复窗口）。
    */
   lookupRequest(payload) {
     const installId = statements.getMetadata.get('install_id')?.value;
     const row = statements.getRequest.get(installId, payload.requestId);
     if (!row) return { kind: 'missing' };
+    const requestedScope = payload.sessionKey ?? '';
+    if (row.session_key !== null && row.session_key !== undefined && row.session_key !== requestedScope) {
+      return { kind: 'missing' };
+    }
     const task = getTaskRow(row.handle);
     if (task) return { kind: 'found', handle: row.handle, task };
     return { kind: 'expired', handle: row.handle };

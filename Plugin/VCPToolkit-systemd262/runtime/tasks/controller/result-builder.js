@@ -34,14 +34,31 @@ function commitStateOf(row) {
   return 'submitted';
 }
 
-/** R07：请求键冲突/过期 → 公开 CONFLICT（不新增公开错误码）。 */
+/** R07：请求键冲突/过期 → 公开 CONFLICT（不新增公开错误码）。
+ *  scopeConflict：该键已属于其他会话作用域（或作用域不一致）——未创建任何任务，
+ *  引导调用方改用新 requestId，而不是把普通多会话撞键升格成人工故障。
+ */
 function buildConflictRequestResult(requestId, internalCode, existing = null) {
   const expired = internalCode === 'REQUEST_EXPIRED';
-  const existingHandle = !expired && existing && typeof existing.handle === 'string' && existing.handle ? existing.handle : null;
-  const existingState = !expired && existing && typeof existing.state === 'string' && existing.state ? existing.state : null;
+  const scopeConflict = internalCode === 'REQUEST_SCOPE_CONFLICT';
+  const existingHandle = !expired && !scopeConflict && existing && typeof existing.handle === 'string' && existing.handle ? existing.handle : null;
+  const existingState = !expired && !scopeConflict && existing && typeof existing.state === 'string' && existing.state ? existing.state : null;
   const summarySuffix = existingHandle
     ? ` (existingHandle=${existingHandle}${existingState ? `, existingState=${existingState}` : ''})`
     : '';
+  const nextAction = scopeConflict
+    ? buildNextAction({
+      kind: 'none',
+      resubmitAllowed: true,
+      hint: '该请求键属于其他会话：本次未创建任何任务；请改用新的 requestId 重新提交，勿复用他会话的键。',
+    })
+    : buildNextAction({
+      kind: 'needs_operator',
+      resubmitAllowed: false,
+      hint: expired
+        ? '请求键已过期（任务墓碑仍在）：本次拒绝；停止自动动作，交人工核对。'
+        : '同一请求键已映射到不同参数指纹：本次拒绝；停止自动动作，交人工核对。',
+    });
   return {
     protocolVersion: 1,
     status: 'error',
@@ -51,19 +68,15 @@ function buildConflictRequestResult(requestId, internalCode, existing = null) {
       ...(expired ? { requestExpired: true } : {}),
       ...(existingHandle ? { existingHandle } : {}),
       ...(existingState ? { existingState } : {}),
-      nextAction: buildNextAction({
-        kind: 'needs_operator',
-        resubmitAllowed: false,
-        hint: expired
-          ? '请求键已过期（任务墓碑仍在）：本次拒绝；停止自动动作，交人工核对。'
-          : '同一请求键已映射到不同参数指纹：本次拒绝；停止自动动作，交人工核对。',
-      }),
+      nextAction,
     },
     error: {
       code: 'CONFLICT',
-      message: expired
-        ? `ShellRun: requestId ${requestId} is expired (request tombstone retained); refusing to create a new task for the same key.`
-        : `ShellRun: requestId ${requestId} already maps to a different command/fingerprint${summarySuffix}; refusing to submit again.`,
+      message: scopeConflict
+        ? `ShellRun: requestId ${requestId} 已被其他会话占用；请改用新的 requestId 重新提交。`
+        : (expired
+          ? `ShellRun: requestId ${requestId} is expired (request tombstone retained); refusing to create a new task for the same key.`
+          : `ShellRun: requestId ${requestId} already maps to a different command/fingerprint${summarySuffix}; refusing to submit again.`),
       retryable: false,
     },
     meta: { complete: true },
