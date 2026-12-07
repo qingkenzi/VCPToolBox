@@ -614,8 +614,15 @@ const OPS = {
       : '';
     const stmt = state === 'terminal' ? statements.listTasksTerminal
       : (state === 'all' ? statements.listTasksAll : statements.listTasksActive);
-    const rows = stmt.all({ scope, limit });
-    return { state, limit, tasks: rows.map(fromSqlRow) };
+    // 多取一行：仅为判定 hasMore，不返回给调用方。
+    const rows = stmt.all({ scope, limit: limit + 1 });
+    const hasMore = rows.length > limit;
+    return {
+      state,
+      limit,
+      hasMore,
+      tasks: (hasMore ? rows.slice(0, limit) : rows).map(fromSqlRow),
+    };
   },
 
   /** 分页清理已确认终态且过期的任务（§5 保留期）。 */

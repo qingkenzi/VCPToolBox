@@ -1316,6 +1316,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           state: res && res.state ? res.state : state,
           limit: res && Number.isSafeInteger(res.limit) ? res.limit : limit,
           count: tasks.length,
+          hasMore: res && res.hasMore === true,
           tasks,
         },
         meta: { complete: true },

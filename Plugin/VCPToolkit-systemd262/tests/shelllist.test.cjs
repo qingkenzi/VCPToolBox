@@ -385,7 +385,8 @@ test('SHELLLIST-09 ai-projection 不得剥除 data.tasks 与已签发的短别�
     data: {
       state: 'active',
       limit: 5,
-      count: 1,
+      count: 2,
+      hasMore: false,
       tasks: [
         { handle: 'hnd-0123abcd', requestId: 'p-1', state: 'running', command: 'sleep 1', cwd: '/', createdAt: 1000 },
         { handle: 'sh-raw-projection-handle', requestId: 'p-2', state: 'running', command: 'sleep 2', cwd: '/', createdAt: 1100 },
@@ -406,6 +407,7 @@ test('SHELLLIST-09 ai-projection 不得剥除 data.tasks 与已签发的短别�
   assert.notEqual(header.data.tasks[1].handle, 'sh-raw-projection-handle', '不得回吐原始长 handle');
   assert.equal(header.data.state, 'active');
   assert.equal(header.data.limit, 5);
+  assert.equal(header.data.hasMore, false, 'ai-projection 不得把 hasMore: false 当默认值裁掉');
   assert.equal(parts.some((p) => p.text.startsWith('[output]')), false, '空 output 不应产生空块');
 });
 
@@ -422,3 +424,52 @@ test('SHELLLIST-10 session-state 入站将 hnd-<8hex> 还原为原始 handle（S
   assert.equal(preparedKill.ok, true);
   assert.equal(preparedKill.effectiveArgs.handle, raw);
 });
+
+// ───────────────────────── 8. hasMore 哨兵行边界 ─────────────────────────
+
+bounded('SHELLLIST-11 hasMore 边界：空/未满/超限/恰好满页/跨状态与跨会话隔离/limit=101 拒', withFixture(async ({ store, ctrl }) => {
+  // 1) 会话内 0 条 -> count:0, hasMore:false
+  const empty = await ctrl.listTasks({ state: 'all', limit: 20 }, { sessionKey: 'sess-A' });
+  assert.equal(empty.status, 'success', JSON.stringify(empty));
+  assert.equal(empty.data.count, 0);
+  assert.equal(empty.data.hasMore, false);
+
+  // 2) 会话内 1 条, limit:20 -> count:1, hasMore:false
+  await store.createIntent(task('sh-hm-1', { createdAt: 1000, sessionKey: HASH_A, requestId: 'hm-r1' }), { maxConcurrent: 16, maxPendingOperations: 64 });
+  const one = await ctrl.listTasks({ state: 'active', limit: 20 }, { sessionKey: 'sess-A' });
+  assert.equal(one.status, 'success', JSON.stringify(one));
+  assert.equal(one.data.count, 1);
+  assert.equal(one.data.hasMore, false);
+
+  // 3) 会话内 >=2 条, limit:1 -> count:1, hasMore:true
+  await store.createIntent(task('sh-hm-2', { createdAt: 2000, sessionKey: HASH_A, requestId: 'hm-r2' }), { maxConcurrent: 16, maxPendingOperations: 64 });
+  const more = await ctrl.listTasks({ state: 'active', limit: 1 }, { sessionKey: 'sess-A' });
+  assert.equal(more.status, 'success', JSON.stringify(more));
+  assert.equal(more.data.count, 1);
+  assert.equal(more.data.hasMore, true);
+  assert.deepEqual(more.data.tasks.map((t) => t.handle), ['sh-hm-2']);
+
+  // 4) 刚好满页无更多：会话内恰好 2 条, limit:2 -> count:2, hasMore:false
+  const exact = await ctrl.listTasks({ state: 'active', limit: 2 }, { sessionKey: 'sess-A' });
+  assert.equal(exact.status, 'success', JSON.stringify(exact));
+  assert.equal(exact.data.count, 2);
+  assert.equal(exact.data.hasMore, false);
+
+  // 5) 跨状态与跨会话不误报：将 sh-hm-2 置终态，并在 sess-B 另建 1 条 active；
+  //    查 sess-A 的 active(limit:1) 必须 count:1, hasMore:false
+  await store.applyEvidence('sh-hm-2', {
+    state: 'succeeded', exit_kind: 'exited', exit_status: '0', service_result: 'success', cause: null,
+  }, { expectedRevision: 0, now: 2100 });
+  await store.createIntent(task('sh-hm-b1', { createdAt: 2200, sessionKey: HASH_B, requestId: 'hm-rb1' }), { maxConcurrent: 16, maxPendingOperations: 64 });
+
+  const scopedActive = await ctrl.listTasks({ state: 'active', limit: 1 }, { sessionKey: 'sess-A' });
+  assert.equal(scopedActive.status, 'success', JSON.stringify(scopedActive));
+  assert.equal(scopedActive.data.count, 1);
+  assert.equal(scopedActive.data.hasMore, false);
+  assert.deepEqual(scopedActive.data.tasks.map((t) => t.handle), ['sh-hm-1']);
+
+  // 6) limit:101 仍报 INVALID_ARGUMENT
+  const over = await ctrl.listTasks({ state: 'all', limit: 101 }, { sessionKey: 'sess-A' });
+  assert.equal(over.status, 'error');
+  assert.equal(over.error.code, 'INVALID_ARGUMENT');
+}));

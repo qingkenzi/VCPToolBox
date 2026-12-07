@@ -328,7 +328,7 @@ function createTaskStore(options = {}) {
     /**
      * ShellList：本会话作用域内的只读任务枚举（v4）。
      * sessionKey 必须是 sessionScopeHash 派生的 64hex；null/缺省 = 无会话作用域（仅命中 '' 任务）。
-     * @returns {Promise<{state:string, limit:number, tasks:object[]}>}
+     * @returns {Promise<{state:string, limit:number, hasMore:boolean, tasks:object[]}>}
      */
     listTasks({ state, limit, sessionKey = null } = {}) {
       return guarded(() => call('listTasks', { state, limit, sessionKey }));
