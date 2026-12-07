@@ -89,6 +89,161 @@ async function findRg() {
 /** 自带 rg 完整性状态的只读快照（供 searchExecute 组装降级原因 / 测试诊断）。 */
 function getBundledRgState() { return bundledRgState; }
 
+/** DR-06：正则解析错误摘要的长度上限（总长，含 `…` 省略号）。 */
+const REGEX_ERROR_LINE_MAX_CHARS = 200;
+const REGEX_ERROR_REASON_MAX_CHARS = 120;
+const REGEX_ERROR_MAX_LINES = 12;
+const REGEX_ERROR_MAX_CHARS = 800;
+
+/** DR-06：裁到 max 个 UTF-16 码元（含省略号，总长严格 ≤ max）。 */
+function clipWithEllipsis(text, max) {
+    if (text.length <= max) return text;
+    if (max <= 0) return '';
+    return `${text.slice(0, max - 1)}…`;
+}
+
+/**
+ * DR-06：箭头列超出可见宽度时，以箭头为中心对「模式片段 + 箭头」成对开窗。
+ *
+ * 长模式（如 300 字符后出错）下，若仍按「保留前 200 列」裁切，箭头会整行掉出窗口，
+ * 调用方只剩一行空白 + 省略号（位置信息反而丢失）。此处改为：
+ *   …<箭头前若干列><箭头所在片段>…
+ *   <对齐空格>^…
+ * 箭头始终可见且与片段列对齐，两行长度均 ≤ max。
+ *
+ * @returns {[string, string]} [片段行, 箭头行]
+ */
+function windowCaretPair(snippet, caret, max) {
+    const caretRun = caret.trim();
+    const caretCol = caret.length - caret.trimStart().length;
+    // 未超出可见宽度（整行不会被裁切）→ 普通裁剪即可。
+    if (caretCol + caretRun.length <= max) return [clipWithEllipsis(snippet, max), clipWithEllipsis(caret, max)];
+
+    const slack = Math.max(16, Math.floor(max / 3)); // 箭头前保留的上下文列数
+    const start = Math.max(0, caretCol - slack);
+    const lead = start > 0 ? 1 : 0; // 前导省略号占 1 列
+
+    let end = Math.min(snippet.length, start + (max - lead));
+    const trail = end < snippet.length;
+    if (trail) end -= 1; // 给尾随省略号留位
+    if (end < start) end = start;
+    const snippetShown = `${lead ? '…' : ''}${snippet.slice(start, end)}${trail ? '…' : ''}`;
+
+    // 箭头在展示片段中的列 = 前导省略号(如有) + (原列 - 窗口起点)，列对齐不变。
+    const offset = lead + (caretCol - start);
+    const room = max - offset;
+    const shownRun = caretRun.length <= room
+        ? caretRun
+        : `${caretRun.slice(0, Math.max(0, room - 1))}…`;
+    const caretShown = `${' '.repeat(Math.max(0, offset))}${shownRun}`;
+    return [snippetShown, caretShown];
+}
+
+/**
+ * DR-06：把 rg 的正则解析错误 stderr 整理为「原因 + 定位」两段式摘要。
+ *
+ * rg 的原始形态是 4 行，第 2~4 行才是定位信息，必须保留（此前只取首行，
+ * 调用方只能看到 `rg: regex parse error:`，既不知错因也不知错在模式哪里）：
+ *
+ *   rg: regex parse error:
+ *       (?:foo()
+ *       ^
+ *   error: unclosed group
+ *
+ * 处理口径：
+ *  - 逐行去尾随空白、丢空行（不改变行内列位置）；
+ *  - `error: <原因>` 行抽为原因（多条以 `; ` 合并）；
+ *  - 其余行（表头 + 模式片段 + ^/~/^^^ 箭头行）按**公共缩进**整体左移：
+ *    模式片段回到 0 列，箭头保持相对列 →「位置」不丢；
+ *  - 逐行与整体长度上限保护（上限为含省略号的总长），超限以 `…` 收尾；
+ *    整体超限时优先保住末尾的「模式片段 + 箭头」定位行。
+ *
+ * @param {string} errText rg 的 stderr 原文
+ * @returns {{reason: string, block: string}}
+ */
+function formatRegexParseError(errText) {
+    const lines = String(errText || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .split('\n')
+        .map((l) => l.replace(/[ \t]+$/, ''))
+        .filter((l) => l.trim() !== '');
+
+    const reasonLines = lines
+        .filter((l) => /^\s*error:/i.test(l))
+        .map((l) => l.replace(/^\s*error:\s*/i, '').trim())
+        .filter(Boolean);
+
+    const headerIdx = lines.findIndex((l) => /regex parse error|error parsing regex/i.test(l));
+    const header = headerIdx >= 0 ? lines[headerIdx].trim() : '';
+    const positionLines = lines.filter((l, i) => i !== headerIdx && !/^\s*error:/i.test(l));
+
+    // 公共缩进整体左移：模式片段回到 0 列，箭头保持相对列（位置信息不丢）。
+    let indent = Infinity;
+    for (const l of positionLines) {
+        const lead = /^[ \t]*/.exec(l)[0].length;
+        if (lead < indent) indent = lead;
+    }
+    if (!Number.isFinite(indent)) indent = 0;
+    const dedented = positionLines.map((l) => l.slice(Math.min(indent, /^[ \t]*/.exec(l)[0].length)));
+
+    let blockLines = [];
+    if (header) blockLines.push(header);
+    blockLines.push(...dedented);
+    // 行数上限：极端多行块保留表头与末尾两行（模式片段 + 箭头定位），中间行让位。
+    if (blockLines.length > REGEX_ERROR_MAX_LINES) {
+        blockLines = [blockLines[0], ...blockLines.slice(-2)];
+    }
+    const clipped = [];
+    for (let i = 0; i < blockLines.length; i++) {
+        const line = blockLines[i];
+        const prev = i > 0 ? blockLines[i - 1] : null;
+        const isCaret = /^[ \t]*[\^~]+[ \t]*$/.test(line);
+        if (isCaret && prev !== null && line.length > REGEX_ERROR_LINE_MAX_CHARS && !/^[ \t]*[\^~]+[ \t]*$/.test(prev)) {
+            // 箭头行会被裁切（含箭头列接近/超出可见宽度）：成对开窗，保证箭头字符不丢。
+            // 注：判据必须是「整行会被裁切」，而非「箭头列 ≥ 上限」——
+            //     caretCol=199、箭头宽≥2 时按旧判据会走普通裁切，^ 全落在第 200 列之后而消失。
+            const [snippetShown, caretShown] = windowCaretPair(prev, line, REGEX_ERROR_LINE_MAX_CHARS);
+            if (clipped.length > 0) clipped[clipped.length - 1] = snippetShown;
+            clipped.push(caretShown);
+            continue;
+        }
+        clipped.push(clipWithEllipsis(line, REGEX_ERROR_LINE_MAX_CHARS));
+    }
+    let block = clipped.join('\n');
+    if (block.length > REGEX_ERROR_MAX_CHARS) {
+        // 整体超限：保留表头 + 末尾两行（片段 + 箭头），其余让位；无箭头行时退化为普通截断。
+        const tail = clipped.slice(-2).join('\n');
+        const headRoom = REGEX_ERROR_MAX_CHARS - tail.length - 1;
+        if (clipped.length > 2 && headRoom > 0 && /^[ \t]*[\^~]+[ \t]*$/.test(clipped[clipped.length - 1])) {
+            block = `${clipWithEllipsis(clipped[0], headRoom)}\n${tail}`;
+        } else {
+            block = clipWithEllipsis(block, REGEX_ERROR_MAX_CHARS);
+        }
+    }
+
+    let reason = reasonLines
+        .map((l) => clipWithEllipsis(l, REGEX_ERROR_REASON_MAX_CHARS))
+        .join('; ');
+    if (reason.length > REGEX_ERROR_LINE_MAX_CHARS) reason = clipWithEllipsis(reason, REGEX_ERROR_LINE_MAX_CHARS);
+    // 原因缺失时退回「非表头、非模式片段、非箭头行」的内容（模式片段已在定位块中展示，不重复）。
+    if (!reason) {
+        const caretIdxs = [];
+        dedented.forEach((l, i) => { if (/^[ \t]*[\^~]+[ \t]*$/.test(l)) caretIdxs.push(i); });
+        const snippetIdxs = new Set(caretIdxs.map((i) => i - 1));
+        const msgLines = dedented.filter((l, i) => !snippetIdxs.has(i) && !caretIdxs.includes(i) && l.trim() !== '');
+        reason = msgLines.join(' ').trim().slice(0, REGEX_ERROR_LINE_MAX_CHARS) || 'parse error';
+    }
+
+    return { reason, block };
+}
+
+/** DR-06：非法正则的摘要正文（原因置首行，随后附 rg 的定位块），供 `invalid pattern` 文案拼接。 */
+function formatRegexParseErrorSummary(errText) {
+    const { reason, block } = formatRegexParseError(errText);
+    return block ? `${reason}\n${block}` : reason;
+}
+
 /**
  * 执行 ripgrep 扫描并完成行截断与会话预算裁剪（不做最终协议封包与证据采集）。
  * R04：stdout/stderr 采集加硬界，用 Buffer 分割完整 JSONL；越界立即强杀子进程。
@@ -208,8 +363,9 @@ async function runRgScan({ rgPath, args, searchPath, effectiveLimit, signal, tru
             // DR-06：rg 因非法正则/模式语法失败时，归因 INVALID_ARGUMENT（可修正参数错）。
             const errText = stderr.trim();
             if (/regex parse error|error parsing regex|repetition operator missing|unclosed group|unmatched paren/i.test(errText)) {
+                const summary = formatRegexParseErrorSummary(errText);
                 reject(Object.assign(
-                    new Error(`Search: invalid pattern (regular expression): ${errText.split('\n')[0] || 'parse error'}`),
+                    new Error(`Search: invalid pattern (regular expression): ${summary}`),
                     { code: 'INVALID_ARGUMENT' },
                 ));
                 return;
@@ -265,6 +421,13 @@ module.exports = {
     findRg,
     getBundledRgState,
     runRgScan,
+    formatRegexParseError,
+    formatRegexParseErrorSummary,
+    clipWithEllipsis,
     MAX_STDOUT_BYTES,
     MAX_STDERR_BYTES,
+    REGEX_ERROR_LINE_MAX_CHARS,
+    REGEX_ERROR_REASON_MAX_CHARS,
+    REGEX_ERROR_MAX_LINES,
+    REGEX_ERROR_MAX_CHARS,
 };

@@ -33,6 +33,10 @@ bounded('DR06-01 非法正则归 INVALID_ARGUMENT', async () => {
   } catch (e) { error = e; }
   assert.equal(error.code, 'INVALID_ARGUMENT', `非法正则应归 INVALID_ARGUMENT，实际 ${error && error.code}`);
   assert.match(String(error.message), /regex/i);
+  assert.match(String(error.message), /unclosed group|unterminated group/i, `非法正则报错不得丢失具体原因，实际: ${error.message}`);
+  // #3：不得只留首行——rg 的定位块（模式片段 + 箭头行）必须一并保留。
+  assert.match(String(error.message), /\(\?:\(\)/, `非法正则报错必须保留模式片段，实际: ${error.message}`);
+  assert.match(String(error.message), /^\s*\^+\s*$/m, `非法正则报错必须保留箭头定位行，实际: ${error.message}`);
 });
 
 // DR06-02：literal=true 不应受正则语法影响。
