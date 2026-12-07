@@ -57,7 +57,7 @@ const { validateRequestId, generateAutoRequestId, requestFingerprint, sessionSco
 const { createCallBudget } = require('../deadline.js');
 const { getDbusCallStats, setDbusCounterEnabled } = require('./systemd-dbus.js');
 const { createWatchLoop } = require('./watch-loop.js');
-const { errWith, absPath, positive, validateRunArgs, validateHandleArg, validateKillArg } = require('./controller/validators.js');
+const { errWith, absPath, positive, validateRunArgs, validateHandleArg, validateKillArg, validateListArgs } = require('./controller/validators.js');
 const { createMaintenance } = require('./controller/maintenance.js');
 const { createOutputWindow } = require('./controller/output-window.js');
 const { createResultBuilder } = require('./controller/result-builder.js');
@@ -104,6 +104,53 @@ const {
   SIGNAL_BY_NUMBER,
   isPlainObject,
 } = require('./results.js');
+
+// ───────────────────── ShellList 紧凑回执常量 ─────────────────────
+
+/** ShellList 默认条数（与 adapter 默认对齐）。 */
+const DEFAULT_LIST_LIMIT = 20;
+/** 单条 command 的紧凑截断上限（单行、防预算被长命令撞爆）。 */
+const LIST_COMMAND_MAX_CHARS = 160;
+
+/**
+ * 单行安全截断：控制符/换行折叠为空格，按码点截取，不切断代理对。
+ * 不修改库中原文，仅影响本条紧凑回执。
+ */
+function compactCommandText(command) {
+  if (typeof command !== 'string') return '';
+  const flat = command.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const points = Array.from(flat);
+  if (points.length <= LIST_COMMAND_MAX_CHARS) return flat;
+  return `${points.slice(0, LIST_COMMAND_MAX_CHARS).join('')}…`;
+}
+
+/**
+ * 只回吐紧凑高价值字段（不回吐日志正文）：
+ * handle / requestId / state / command / cwd / createdAt / startedAt / finishedAt / exitCode / signal。
+ * handle 原样返回，由 adapter 统一签发 hnd-<8hex> 短别名（本层不依赖 session 存储）。
+ */
+function compactListTask(row) {
+  if (!row || typeof row !== 'object') return row;
+  const out = {
+    handle: row.handle,
+    state: row.state,
+    command: compactCommandText(row.command),
+    cwd: row.cwd,
+    createdAt: row.created_at,
+  };
+  if (typeof row.request_id === 'string' && row.request_id.length > 0) out.requestId = row.request_id;
+  if (Number.isSafeInteger(row.started_at)) out.startedAt = row.started_at;
+  if (Number.isSafeInteger(row.finished_at)) out.finishedAt = row.finished_at;
+  if (isTerminalFinal(row.state)) {
+    if (row.exit_kind === 'exited' && typeof row.exit_status === 'string' && /^-?[0-9]+$/.test(row.exit_status)) {
+      const code = Number(row.exit_status);
+      if (Number.isSafeInteger(code)) out.exitCode = code;
+    } else if ((row.exit_kind === 'killed' || row.exit_kind === 'dumped') && typeof row.exit_status === 'string') {
+      out.signal = row.exit_status;
+    }
+  }
+  return out;
+}
 
 // ────────────────────────────── 控制器 ──────────────────────────────
 
@@ -466,7 +513,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           try {
             const res = await casWrite(handle, (cur) => (isTerminalFinal(cur.state) ? {} : {
               state: TASK_STATE.UNKNOWN, cause: 'identity_mismatch', uncertainty_reason: 'identity_mismatch', recovery_stalled: true,
-            }), (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev }));
+            }), (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
             row = res.task;
           } catch { /* keep */ }
           return row;
@@ -474,7 +521,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         if (inv && !row.systemd_invocation_id) {
           try {
             const res = await casWrite(handle, () => ({ systemd_invocation_id: inv }), (h, patch, rev) =>
-              store.applyEvidence(h, patch, { expectedRevision: rev }));
+              store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
             row = res.task;
           } catch { /* 存储暂不可用：下个 tick 重试 */ }
         }
@@ -482,7 +529,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         if (ev) {
           try {
             const res = await casWrite(handle, (cur) => reduceTask(cur, ev), (h, patch, rev) =>
-              store.applyEvidence(h, patch, { expectedRevision: rev }));
+              store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
             row = res.task;
           } catch { /* 归并失败不吞事实：行保持原状 */ }
         }
@@ -510,7 +557,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           recovery_progress_key: key,
           recovery_no_progress: nextCount,
           ...(stalled ? { recovery_stalled: true } : {}),
-        }), (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev }));
+        }), (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
         return res.task || row;
       } catch { /* 存储暂不可用：下 tick 重试 */ }
     }
@@ -626,7 +673,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         try {
           await casWrite(row.handle, (cur) => (isTerminalFinal(cur.state) ? {}
             : reduceTask(cur, { kind: 'boot_change' })), (h, patch, rev) =>
-            store.applyEvidence(h, patch, { expectedRevision: rev }));
+            store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
           recoveryReport.deviations.push({ handle: row.handle, kind: 'boot_changed', detail: 'no matching old-boot receipt; unknown' });
         } catch (e) {
           recoveryReport.deviations.push({ handle: row.handle, kind: 'boot_reconcile_failed', detail: String(e && e.message) });
@@ -849,6 +896,9 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           request_fingerprint: fingerprint,
           request_fingerprint_version: LIMITS.REQUEST_FINGERPRINT_VERSION,
           request_session_key: requestSessionKey,
+          // v4（ShellList）：任务行同步记录会话作用域，供只读枚举严格过滤。
+          // 无 sessionKey 的调用方显式写 ''（而不是 NULL，NULL 只属于旧库历史行）。
+          session_key: requestSessionKey ?? '',
         }, reservation);
       } catch (e) {
         // 内部码 REQUEST_CONFLICT / REQUEST_EXPIRED / REQUEST_SCOPE_CONFLICT → 公开 CONFLICT（不新增公开码）
@@ -923,7 +973,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         try {
           await store.recordStartOutcome(handle, {
             startOutcome: START_OUTCOME.NOT_SENT, state: TASK_STATE.FAILED, uncertaintyReason: null,
-            expectedRevision: row.revision, patch: { cause: 'start_not_sent_cancelled' },
+            expectedRevision: row.revision, now: now(), patch: { cause: 'start_not_sent_cancelled' },
           });
         } catch { /* best-effort */ }
         return buildCancelledResult({ handle, taskState: TASK_STATE.FAILED, message: 'cancelled before Start; start_outcome=not_sent' });
@@ -952,6 +1002,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
             state: TASK_STATE.FAILED,
             uncertaintyReason: null,
             expectedRevision: row.revision,
+            now: now(),
             patch: { cause: 'start_rejected' },
           }).catch(() => {});
           return toErrorResult(Object.assign(
@@ -964,7 +1015,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         if (notSent) {
           await store.recordStartOutcome(handle, {
             startOutcome: START_OUTCOME.NOT_SENT, state: TASK_STATE.FAILED, uncertaintyReason: null,
-            expectedRevision: row.revision, patch: { cause: 'start_not_sent' },
+            expectedRevision: row.revision, now: now(), patch: { cause: 'start_not_sent' },
           }).catch(() => {});
           return toErrorResult(Object.assign(
             errWith('CANCELLED', 'Start 未发送（取消/超期/底层门禁拒绝）：任务未创建、无副作用。'),
@@ -1229,6 +1280,51 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     return { handle: lookup.handle };
   }
 
+  // ───────────────────── listTasks（ShellList） ─────────────────────
+
+  /**
+   * ShellList：本会话作用域内的只读任务枚举（v4）。
+   * 严格只从可信 hostContext.sessionKey 经 sessionScopeHash 派生作用域；
+   * 不读取任何 raw args 中的会话键，杜绝调用方通过参数伪造/越权。
+   */
+  async function listTasks(args = {}, context = {}) {
+    return trackCall(() => listTasksInner(args, context));
+  }
+
+  async function listTasksInner(args, context) {
+    try {
+      validateListArgs(args);
+    } catch (e) {
+      return toErrorResult(e);
+    }
+    try {
+      await ensureReady();
+    } catch (e) {
+      return toErrorResult(e);
+    }
+    const sessionKey = sessionScopeHash(context && context.sessionKey);
+    const state = args.state === undefined ? 'active' : args.state;
+    const limit = args.limit === undefined ? DEFAULT_LIST_LIMIT : args.limit;
+    try {
+      const res = await store.listTasks({ state, limit, sessionKey });
+      const tasks = Array.isArray(res && res.tasks) ? res.tasks.map(compactListTask) : [];
+      return {
+        protocolVersion: 1,
+        status: 'success',
+        output: '',
+        data: {
+          state: res && res.state ? res.state : state,
+          limit: res && Number.isSafeInteger(res.limit) ? res.limit : limit,
+          count: tasks.length,
+          tasks,
+        },
+        meta: { complete: true },
+      };
+    } catch (e) {
+      return toErrorResult(e);
+    }
+  }
+
   // ───────────────────── kill ─────────────────────
 
   async function kill(args, context = {}) {
@@ -1292,7 +1388,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         }
         try {
           const res2 = await casWrite(handle, () => ({ stop_dispatch_state: 'dispatching' }),
-            (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev }));
+            (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
           row = res2.task;
         } catch { /* 存储暂不可用：仍以 dispatching 意图继续，但 ack 验证会保守 */ }
 
@@ -1324,7 +1420,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
               stop_ack_request_id: effectiveStopReqId,
               stop_ack_invocation_id: row.systemd_invocation_id || null,
               stop_ack_boot_id: row.boot_id,
-            }), (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev }));
+            }), (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
             row = ack.task;
           } catch (e) { ackErr = e; /* 持久化失败 → 不能宣称跨重启可证明；降 uncertain */ }
           if (ackErr) { stopSent = 'uncertain'; }
@@ -1332,7 +1428,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
           // 超时/断线：持久化 uncertain（能写时），不补发
           try {
             const u = await casWrite(handle, () => ({ stop_dispatch_state: 'uncertain' }),
-              (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev }));
+              (h, patch, rev) => store.applyEvidence(h, patch, { expectedRevision: rev, now: now() }));
             row = u.task;
           } catch { /* 存储不可用：内存 confirmedStops 仍不置位 */ }
         }
@@ -1409,6 +1505,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     run,
     awaitTask,
     kill,
+    listTasks,
     beginShutdown,
     shutdown,
     // D-① 清理链内省（仅 evidence/宿主诊断用；**不进协议结果、不进模型可见输出**）

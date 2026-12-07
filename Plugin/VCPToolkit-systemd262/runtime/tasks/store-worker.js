@@ -102,7 +102,7 @@ function prepareStatements() {
         service_result, exit_kind, exit_status, cause, uncertainty_reason,
         receipt_digest, expires_at, stop_dispatch_state, stop_ack_at, stop_ack_request_id,
         stop_ack_invocation_id, stop_ack_boot_id, recovery_stalled, recovery_no_progress,
-        recovery_progress_key
+        recovery_progress_key, session_key
       ) VALUES (
         @handle, @install_id, @boot_id, @unit, @systemd_invocation_id, @state, @revision,
         @created_at, @started_at, @finished_at, @command, @cwd, @effective_policy_json,
@@ -110,7 +110,7 @@ function prepareStatements() {
         @service_result, @exit_kind, @exit_status, @cause, @uncertainty_reason,
         @receipt_digest, @expires_at, @stop_dispatch_state, @stop_ack_at, @stop_ack_request_id,
         @stop_ack_invocation_id, @stop_ack_boot_id, @recovery_stalled, @recovery_no_progress,
-        @recovery_progress_key
+        @recovery_progress_key, @session_key
       )
     `),
     getTask: db.prepare('SELECT * FROM tasks WHERE handle = ?'),
@@ -141,6 +141,33 @@ function prepareStatements() {
     `),
     insertReceipt: db.prepare('INSERT INTO receipts(identity, handle, digest, imported_at) VALUES (?, ?, ?, ?)'),
     getReceipt: db.prepare('SELECT * FROM receipts WHERE identity = ?'),
+    // v4（ShellList）：只读枚举。严格按当前会话作用域过滤：
+    //   session_key = @scope —— 有 sessionKey 只命中本会话哈希；无 sessionKey 只命中 ''（显式无作用域）。
+    //   旧库历史行 session_key IS NULL，对任何调用方都不可见（不泄露历史任务）。
+    // 排序：created_at DESC 取最近 N 条，handle DESC 作稳定消歧。
+    listTasksActive: db.prepare(`
+      SELECT t.*, r.request_id AS request_id
+      FROM tasks t LEFT JOIN task_requests r ON r.handle = t.handle
+      WHERE t.session_key = @scope
+        AND t.state IN ('queued','starting','running','unknown')
+      ORDER BY t.created_at DESC, t.handle DESC
+      LIMIT @limit
+    `),
+    listTasksTerminal: db.prepare(`
+      SELECT t.*, r.request_id AS request_id
+      FROM tasks t LEFT JOIN task_requests r ON r.handle = t.handle
+      WHERE t.session_key = @scope
+        AND t.state IN ('succeeded','failed','cancelled','timed_out')
+      ORDER BY t.created_at DESC, t.handle DESC
+      LIMIT @limit
+    `),
+    listTasksAll: db.prepare(`
+      SELECT t.*, r.request_id AS request_id
+      FROM tasks t LEFT JOIN task_requests r ON r.handle = t.handle
+      WHERE t.session_key = @scope
+      ORDER BY t.created_at DESC, t.handle DESC
+      LIMIT @limit
+    `),
     deleteExpired: db.prepare('DELETE FROM tasks WHERE handle = ?'),
     deleteReceiptsFor: db.prepare('DELETE FROM receipts WHERE handle = ?'),
     // R05 v2 请求账本
@@ -161,44 +188,97 @@ function buildUpdate(patch) {
   return { sql: `UPDATE tasks SET ${assignments}, revision = revision + 1 WHERE handle = @__handle`, keys };
 }
 
-/** 在事务内应用 patch（revision/CAS，§5）。 */
-function applyPatch(handle, patch, expectedRevision) {
-  // R05：非负整数列写库前校验（不能只加建表 SQL）。
-  if (patch && typeof patch === 'object') {
-    for (const col of NON_NEGATIVE_INT_COLUMNS) {
-      if (col in patch && patch[col] !== null && patch[col] !== undefined) {
-        if (!Number.isSafeInteger(patch[col]) || patch[col] < 0) {
-          const e = new Error(`Column ${col} must be a non-negative integer (got ${JSON.stringify(patch[col])}).`);
-          e.code = 'INVALID_ARGUMENT';
-          throw e;
-        }
+/**
+ * P1：终态首次落库 finished_at（同源时钟、毫秒级、单调下限、幂等）。
+ *
+ * 规则（单一写库边界，覆盖 applyEvidence/recordStartOutcome/importReceipt 全部终态迁移）：
+ *  - 仅当"首次进入终态"（cur 非终态且 patch.state 为终态）时自动写入；
+ *    unknown 不是已确认终态，日后收敛为真终态仍算首次进入。
+ *  - 时间源：调用方传入的 now（controller 的 clock，与 created_at/started_at 同源）；
+ *    缺省才回落 Date.now()。值必须是安全正整数。
+ *  - 单调下限：finished_at >= created_at，若 started_at 非空则 >= started_at；
+ *    时钟回拨/旧值不会写出"早于创建"的终态时间。
+ *  - 幂等护栏：已有非空 finished_at 的行，patch 里的 finished_at 一律忽略，
+ *    重复对账/清理不得覆写首次终态时间。
+ */
+function resolveTerminalPatch(cur, patch, nowMs) {
+  if (!patch || typeof patch !== 'object') return patch;
+  const next = { ...patch };
+  const hasFinished = Object.prototype.hasOwnProperty.call(next, 'finished_at');
+  const enteringTerminal = typeof next.state === 'string'
+    && TERMINAL_FINAL_STATES.includes(next.state)
+    && !TERMINAL_FINAL_STATES.includes(cur.state);
+
+  // 幂等护栏：已固化的 finished_at 永不被覆写（显式或隐式均同）。
+  if (cur.finished_at !== null && cur.finished_at !== undefined) {
+    if (hasFinished) delete next.finished_at;
+    return next;
+  }
+
+  if (!enteringTerminal) {
+    // 只有“首次进入终态”才允许写 finished_at：非终态 patch 里显式/隐式的值一律忽略，
+    // 避免留下“state=running 但有终态时间”的不一致行。
+    if (hasFinished) delete next.finished_at;
+    return next;
+  }
+
+  let proposed = hasFinished ? next.finished_at : undefined;
+  if (!Number.isSafeInteger(proposed) || proposed < 0) {
+    proposed = (Number.isSafeInteger(nowMs) && nowMs > 0) ? nowMs : Date.now();
+  }
+  const floor = Math.max(
+    Number.isSafeInteger(cur.created_at) ? cur.created_at : 0,
+    Number.isSafeInteger(cur.started_at) ? cur.started_at : 0,
+  );
+  if (proposed < floor) proposed = floor;
+  next.finished_at = proposed;
+  return next;
+}
+
+/** 非负整数列写库前校验（不能只加建表 SQL）。 */
+function validateNonNegativeColumns(patch) {
+  if (!patch || typeof patch !== 'object') return;
+  for (const col of NON_NEGATIVE_INT_COLUMNS) {
+    if (col in patch && patch[col] !== null && patch[col] !== undefined) {
+      if (!Number.isSafeInteger(patch[col]) || patch[col] < 0) {
+        const e = new Error(`Column ${col} must be a non-negative integer (got ${JSON.stringify(patch[col])}).`);
+        e.code = 'INVALID_ARGUMENT';
+        throw e;
       }
     }
   }
-  const built = buildUpdate(patch);
-  if (!built) {
-    // 空 patch（或全是白名单外字段）同样必须做 CAS 校验：
-    // 否则错误的 expectedRevision 收不到 REVISION_CONFLICT，调用方会把“没写入”误当已校验
-    //（审核报告 P2-1）。
-    return db.transaction(() => {
-      const cur = statements.getTask.get(handle);
-      if (!cur) {
-        const e = new Error(`Unknown task handle: ${handle}`);
-        e.code = 'NOT_FOUND';
-        throw e;
-      }
-      if (Number.isInteger(expectedRevision) && cur.revision !== expectedRevision) {
-        const e = new Error(`Revision conflict: expected ${expectedRevision}, found ${cur.revision}`);
-        e.code = 'REVISION_CONFLICT';
-        throw e;
-      }
-      return { changed: false, task: cur };
-    })();
-  }
-  const stmt = db.prepare(built.sql);
-  const params = { __handle: handle };
-  for (const k of built.keys) params[k] = toSqlValue(k, patch[k]);
+}
 
+/**
+ * 统一构造受保护的 UPDATE（finished_at 首次落库 + 终态复活/身份改绑/非负整数护栏）。
+ * applyPatch 与 importReceipt 共用，避免两个写库边界各自演化出不同规则。
+ * @returns {{changed:boolean, task?:object, effective?:object, built?:object}}
+ */
+function buildGuardedUpdate(cur, patch, nowMs) {
+  validateNonNegativeColumns(patch);
+  const effective = resolveTerminalPatch(cur, patch, nowMs);
+  const built = buildUpdate(effective);
+  if (!built) return { changed: false, task: cur };
+  // R05：终态不得被迟到的 accepted/running patch 复活（同值 no-op 允许）。
+  if (effective && typeof effective.state === 'string' && effective.state !== cur.state) {
+    if (TERMINAL_FINAL_STATES.includes(cur.state) && !TERMINAL_FINAL_STATES.includes(effective.state)) {
+      const e = new Error(`Refusing to revive terminal task ${cur.handle} (${cur.state} -> ${effective.state}).`);
+      e.code = 'TERMINAL_REVIVAL';
+      throw e;
+    }
+  }
+  // R05：InvocationID 仅允许 null→首个可信值，不允许不同非空值替换。
+  if (built.keys.includes('systemd_invocation_id') && effective.systemd_invocation_id && cur.systemd_invocation_id
+      && effective.systemd_invocation_id !== cur.systemd_invocation_id) {
+    const e = new Error(`Refusing to rebind invocation id for ${cur.handle}.`);
+    e.code = 'IDENTITY_INVALID';
+    throw e;
+  }
+  return { changed: true, effective, built };
+}
+
+/** 在事务内应用 patch（revision/CAS，§5）。nowMs 为同源时钟毫秒值（可缺省）。 */
+function applyPatch(handle, patch, expectedRevision, nowMs) {
   const tx = db.transaction(() => {
     const cur = statements.getTask.get(handle);
     if (!cur) {
@@ -212,22 +292,16 @@ function applyPatch(handle, patch, expectedRevision) {
       e.code = 'REVISION_CONFLICT';
       throw e;
     }
-    // R05：终态不得被迟到的 accepted/running patch 复活（同值 no-op 允许）。
-    if (patch && typeof patch.state === 'string' && patch.state !== cur.state) {
-      if (TERMINAL_FINAL_STATES.includes(cur.state) && !TERMINAL_FINAL_STATES.includes(patch.state)) {
-        const e = new Error(`Refusing to revive terminal task ${handle} (${cur.state} -> ${patch.state}).`);
-        e.code = 'TERMINAL_REVIVAL';
-        throw e;
-      }
+    const guarded = buildGuardedUpdate(cur, patch, nowMs);
+    if (!guarded.changed) {
+      // 空 patch（或全是白名单外字段）同样必须做 CAS 校验：
+      // 否则错误的 expectedRevision 收不到 REVISION_CONFLICT，调用方会把“没写入”误当已校验
+      //（审核报告 P2-1）。
+      return { changed: false, task: cur };
     }
-    // R05：InvocationID 仅允许 null→首个可信值，不允许不同非空值替换。
-    if (built.keys.includes('systemd_invocation_id') && patch.systemd_invocation_id && cur.systemd_invocation_id
-        && patch.systemd_invocation_id !== cur.systemd_invocation_id) {
-      const e = new Error(`Refusing to rebind invocation id for ${handle}.`);
-      e.code = 'IDENTITY_INVALID';
-      throw e;
-    }
-    stmt.run(params);
+    const params = { __handle: handle };
+    for (const k of guarded.built.keys) params[k] = toSqlValue(k, guarded.effective[k]);
+    db.prepare(guarded.built.sql).run(params);
     return { changed: true, task: fromSqlRow(statements.getTask.get(handle)) };
   });
   return tx();
@@ -384,6 +458,8 @@ const OPS = {
         recovery_stalled: false,
         recovery_no_progress: 0,
         recovery_progress_key: null,
+        // v4：会话作用域。'' = 显式无作用域（无 sessionKey 的调用方），NULL 只属于旧库历史行。
+        session_key: task.session_key ?? '',
       };
       const bind = {};
       for (const k of TASK_COLUMNS) bind[k] = toSqlValue(k, row[k]);
@@ -441,7 +517,7 @@ const OPS = {
       start_attempted: true,
       state: payload.state || 'starting',
       started_at: payload.startedAt ?? null,
-    }), payload.expectedRevision);
+    }), payload.expectedRevision, payload.now);
   },
 
   /** 记录启动结果（§5 start_outcome）。 */
@@ -451,12 +527,12 @@ const OPS = {
       systemd_invocation_id: payload.systemdInvocationId ?? undefined,
       state: payload.state || (payload.startOutcome === 'rejected' ? 'failed' : 'running'),
       uncertainty_reason: payload.uncertaintyReason ?? null,
-    }), payload.expectedRevision);
+    }), payload.expectedRevision, payload.now);
   },
 
   /** 应用 reducer 产出的 patch（单事务，revision+1）。 */
   applyEvidence(payload) {
-    return applyPatch(payload.handle, payload.patch, payload.expectedRevision);
+    return applyPatch(payload.handle, payload.patch, payload.expectedRevision, payload.now);
   },
 
   /** 记录停止请求（§9）。 */
@@ -465,7 +541,7 @@ const OPS = {
       stop_requested_at: payload.at,
       stop_request_id: payload.stopRequestId ?? null,
       termination: 'requested',
-    }), payload.expectedRevision);
+    }), payload.expectedRevision, payload.now);
   },
 
   /**
@@ -497,12 +573,14 @@ const OPS = {
       }
       statements.insertReceipt.run(identity, handle, digest, importedAt);
       if (patch && Object.keys(patch).length > 0) {
-        const built = buildUpdate(patch);
-        if (built) {
-          const stmt = db.prepare(built.sql);
+        // P1：receipt 导入是主终态迁移路径之一，同样经统一护栏（finished_at 首次落库、
+        // 幂等不覆写、>= created_at/started_at，以及终态复活/身份改绑/非负整数校验）。
+        // 传入 importedAt（controller 的同源时钟）。
+        const guarded = buildGuardedUpdate(statements.getTask.get(handle), patch, importedAt);
+        if (guarded.changed) {
           const params = { __handle: handle };
-          for (const k of built.keys) params[k] = toSqlValue(k, patch[k]);
-          stmt.run(params);
+          for (const k of guarded.built.keys) params[k] = toSqlValue(k, guarded.effective[k]);
+          db.prepare(guarded.built.sql).run(params);
         }
       }
       return { imported: true, duplicate: false, task: statements.getTask.get(handle) ? fromSqlRow(statements.getTask.get(handle)) : null };
@@ -519,6 +597,25 @@ const OPS = {
       limit,
     });
     return { tasks: rows.map(fromSqlRow), limit };
+  },
+
+  /**
+   * ShellList：本会话作用域内的只读任务枚举（v4）。
+   * state ∈ active|terminal|all（已由 adapter/controller 严格校验，此处仅防御性约束）；
+   * limit ∈ 1..100（默认 20）。返回行含 task_requests.request_id（若存在）。
+   */
+  listTasks(payload) {
+    const state = payload.state === 'terminal' || payload.state === 'all' ? payload.state : 'active';
+    const limit = clampTaskListLimit(payload.limit);
+    // 作用域：非空 sessionKey（sessionScopeHash 64hex）或显式无作用域 ''。
+    // 绝不接受 raw args 传入的“会话键”；调用方（controller）只从可信 hostContext 派生。
+    const scope = (typeof payload.sessionKey === 'string' && payload.sessionKey.length > 0)
+      ? payload.sessionKey
+      : '';
+    const stmt = state === 'terminal' ? statements.listTasksTerminal
+      : (state === 'all' ? statements.listTasksAll : statements.listTasksActive);
+    const rows = stmt.all({ scope, limit });
+    return { state, limit, tasks: rows.map(fromSqlRow) };
   },
 
   /** 分页清理已确认终态且过期的任务（§5 保留期）。 */
@@ -581,6 +678,14 @@ function clampLimit(v) {
   if (n < 1) return 1;
   if (n > 1000) return 1000;
   return n;
+}
+
+/** ShellList limit 硬上限 100（默认 20）。 */
+function clampTaskListLimit(v) {
+  if (!Number.isSafeInteger(v)) return 20;
+  if (v < 1) return 1;
+  if (v > 100) return 100;
+  return v;
 }
 
 /** 惰性加载原生依赖：允许宿主在测试中注入替身。 */

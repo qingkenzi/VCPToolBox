@@ -76,6 +76,13 @@ env -u R10 -u R10_SOURCE_DIR -u R10_ROOT \
   - `npm test`：**340 项通过，0 失败，0 跳过**（含 `tests/task-lock-native.test.cjs` 5 项 native 锁回归、`tests/config-assembly-passthrough.test.cjs` 2 项配置贯通、`tests/path-decoupling.test.cjs` 2 项路径解耦、`tests/toolkit-debt-cleanup.test.cjs` 5 项技术债静态护栏）。
   - `npm run test:contract`：**14 项通过，0 失败，0 跳过**。
   - `/tmp` 冷安装（排除 `node_modules/`、`state/`、私有 `config.env`，隔离 npm cache）：`npm install` 成功（54 packages），随后 `npm run check` / `npm test` / `npm run test:contract` 全部通过；`usocket@0.3.0` 作为 dbus-next 的 optional 依赖未安装，不影响安装与运行。
+- **2026-12-07 实测复核**（Node `v24.22.3` / ABI 137，P1 `tasks.finished_at` 终态落库 + 只读枚举 `ShellList`）：
+  - `npm run check`：通过（26 项必备文件、元数据/配置键/native 哈希/文档链接及 119 个 JS/CJS + 5 个 JSON 语法全绿）。
+  - `npm test`：**400 项通过，0 失败，0 跳过**。新增覆盖：
+    - `tests/task-finished-at.test.cjs` 9 项：`succeeded/failed/cancelled/timed_out` 首次进入终态写入 `finished_at` 且 `>= created_at`（`started_at` 非空时 `>= started_at`）；启动拒绝路径；receipt 首导终态 = `importedAt` 且重复导入不覆写；非终态 patch 不写 `finished_at`；重复对账空 patch 与迟到终态 patch 均不覆写；时钟回拨钳制；controller 注入 `clock` 同源。
+    - `tests/shelllist.test.cjs` 10 项：`active(默认)/terminal/all` 过滤与 `createdAt DESC` + limit；非法 `state`/`limit`（含字符串数字、小数、0/101）`INVALID_ARGUMENT`；`command` 单行截断；A/B 跨会话隔离与无会话仅见 `''`；v3→v4 迁移历史 NULL 行不可见；`ShellRun(background)`→`ShellList`→`hnd-8hex`→`ShellAwait/ShellKill` 闭环；Shell 门禁 `DEPENDENCY_UNAVAILABLE`；ai-projection 保留短别名；session-state 入站还原。
+    - 既有 `tests/repair/R05-contract.test.cjs`、`tests/shellkill-requestid.test.cjs` 的 schema 版本断言改为与 `schema.SCHEMA_VERSION` 同源（v4）。
+  - `npm run test:contract`：**14 项通过，0 失败，0 跳过**（阶段一 protocol-v1 合同不变）。
 - **2026-12-07 实测复核**（Node `v24.22.3` / ABI 137，窗口读同 fd 全文哈希入账 + unpinned 诚实化 + `EditFile` 可选 `replaceAll`）：
   - `npm run check`：通过（26 项必备文件、元数据/配置键/native 哈希/文档链接及 117 个 JS/CJS + 5 个 JSON 语法全绿）。
   - `npm test`：**381 项通过，0 失败，0 跳过**（新增 `tests/readfile-window-hash.test.cjs` 6 项：同一次 open 内派生全文 SHA-256、窗口读不标 `unpinned` 且省略 `expectedHash` 的 `EditFile` 一次成功、外部改动后仍 `CONFLICT`、从未读过 vs 只读过 unpinned 片段文案区分、unpinned 观察可升级、批量窗口读入账；新增 `tests/editfile-replaceall.test.cjs` 10 项：非重叠全量替换/`newText` 含 `oldText` 不递归、缺省与 `false` 多处命中拒、非布尔拒、与锚点混传拒、命中 0 次拒、重叠拒、CRLF 保持与宿主直连隐式哈希联动，均零写入）。

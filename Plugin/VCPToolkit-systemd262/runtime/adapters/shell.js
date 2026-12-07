@@ -83,6 +83,12 @@ function decodeHandle(value, tool) {
 /** R07：请求键形态：^[A-Za-z0-9._:-]{1,128}$。 */
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
+/** ShellList 合法 state 枚举（默认 active）。 */
+const LIST_STATES = Object.freeze(['active', 'terminal', 'all']);
+/** ShellList limit 默认值与硬上限。 */
+const LIST_LIMIT_DEFAULT = 20;
+const LIST_LIMIT_MAX = 100;
+
 /** 解码可选 requestId（ShellRun）。缺失 → undefined。 */
 function decodeOptionalRequestId(value, tool) {
   if (value === undefined || value === null) return undefined;
@@ -187,6 +193,62 @@ function decodeShellAwaitArgs(raw) {
   return decoded;
 }
 
+// ───────────────────────── ShellList ─────────────────────────
+
+/**
+ * 解码 ShellList 参数（严格）：
+ *  - state：可选字符串，仅 'active'（默认）| 'terminal' | 'all'；其余值 INVALID_ARGUMENT。
+ *  - limit：可选正整数，默认 20，上限 100；非 number、小数、不安全整数、字符串数字、越界均拒绝。
+ *    （刻意不接受 "20" 这类数字字符串：本工具是只读枚举，宁可让参数形状错误显式报错。）
+ * 不读取 raw args 中的任何会话键：会话作用域只由可信 hostContext.sessionKey 派生。
+ * @returns {{state?: string, limit?: number}}
+ */
+function decodeShellListArgs(raw) {
+  if (!isPlainObject(raw)) throw invalid('ShellList: args must be an object.');
+  const decoded = {};
+  if (raw.state !== undefined) {
+    if (typeof raw.state !== 'string' || !LIST_STATES.includes(raw.state)) {
+      throw invalid(`ShellList: "state" must be one of ${LIST_STATES.join('|')}.`);
+    }
+    decoded.state = raw.state;
+  }
+  if (raw.limit !== undefined) {
+    if (typeof raw.limit !== 'number' || !Number.isSafeInteger(raw.limit)
+        || raw.limit < 1 || raw.limit > LIST_LIMIT_MAX) {
+      throw invalid(`ShellList: "limit" must be a safe integer between 1 and ${LIST_LIMIT_MAX}.`);
+    }
+    decoded.limit = raw.limit;
+  }
+  return decoded;
+}
+
+/**
+ * 签发短别名：ShellList 返回的每条任务 handle 经 alias-store 的 issueHandleAlias
+ * 变成 hnd-<8hex>，使调用方可直接拿返回值调 ShellAwait / ShellKill，不暴露原始长 handle。
+ * 仅改写 data.tasks[].handle；其余字段原样保留（紧凑回执已由 controller 收口）。
+ */
+function issueListHandleAliases(raw, issueHandleAlias) {
+  if (!raw || typeof raw !== 'object' || !raw.data || !Array.isArray(raw.data.tasks)) return raw;
+  // fail-closed：没有可用的签发器时绝不回吐原始长 handle（handle 是跨会话能力票据，
+  // 直接暴露会绕过会话隔离）。此时以受控依赖错误失败，而不是降级。
+  if (typeof issueHandleAlias !== 'function') {
+    const e = new Error('ShellList: handle alias store unavailable.');
+    e.code = 'DEPENDENCY_UNAVAILABLE';
+    throw e;
+  }
+  const tasks = raw.data.tasks.map((task) => {
+    if (!task || typeof task !== 'object' || typeof task.handle !== 'string' || task.handle.length === 0) return task;
+    const aliased = issueHandleAlias(task.handle);
+    if (typeof aliased !== 'string' || aliased.length === 0) {
+      const e = new Error('ShellList: failed to issue a handle alias.');
+      e.code = 'DEPENDENCY_UNAVAILABLE';
+      throw e;
+    }
+    return { ...task, handle: aliased };
+  });
+  return { ...raw, data: { ...raw.data, tasks } };
+}
+
 // ───────────────────────── ShellKill ─────────────────────────
 
 /** 解码 ShellKill 参数（R07 对称）：handle 与 requestId 必须且只能提供一个。 */
@@ -207,14 +269,60 @@ function decodeShellKillArgs(raw) {
  * 创建 Shell 适配器集合。
  *
  * @param {object} controller 任务控制器替身/真实实现，需提供：
- *        run(args, context) / awaitTask(args, context) / kill(args, context)
- * @returns {{ ShellRun: object, ShellAwait: object, ShellKill: object }}
+ *        run(args, context) / awaitTask(args, context) / kill(args, context)；
+ *        ShellList 额外依赖 listTasks(args, context)。
+ * @param {object} [options]
+ * @param {Function} [options.issueHandleAlias] 短别名签发器（缺省用会话级默认实现）；
+ *        仅用于 ShellList 的紧凑回执，不参与其他工具。
+ * @param {Function} [options.resolveHandleAlias] 短别名解析器（hnd-<8hex> → 原始 handle）；
+ *        用于调用方未经 toolkit 入站改写直接调 runtime 的场景（与 ShellList 签发同一账本）。
+ * @returns {{ ShellRun: object, ShellAwait: object, ShellKill: object, ShellList: object }}
  *          可直接并入 createRegistry 的 entries。
  */
-function createShellAdapters(controller) {
+function createShellAdapters(controller, options = {}) {
   if (!controller || typeof controller !== 'object') {
     throw new TypeError('createShellAdapters: controller is required');
   }
+  const issueHandleAlias = typeof options.issueHandleAlias === 'function'
+    ? options.issueHandleAlias
+    : (() => {
+      // 缺省回退到默认会话状态（同进程内统一别名账本）；按需 require 避免循环依赖。
+      const { defaultSessionState } = require('../session-state.js');
+      return defaultSessionState.issueHandleAlias;
+    })();
+  const resolveHandleAlias = typeof options.resolveHandleAlias === 'function'
+    ? options.resolveHandleAlias
+    : (() => {
+      const { defaultSessionState } = require('../session-state.js');
+      return defaultSessionState.resolveHandleAlias;
+    })();
+
+  /**
+   * 入站短别名还原（仅 hnd- 前缀）：保证 ShellList 的返回值可直接传给 ShellAwait/ShellKill。
+   * 失败返回 protocol-v1 错误（INVALID_ARGUMENT + 可行动文案），不进入 controller。
+   */
+  const resolveAliasOrError = (decoded, tool) => {
+    if (!decoded || typeof decoded.handle !== 'string' || !decoded.handle.startsWith('hnd-')) {
+      return { decoded };
+    }
+    const res = resolveHandleAlias(decoded.handle);
+    if (!res || res.ok !== true) {
+      const message = (res && typeof res.message === 'string' && res.message)
+        ? res.message
+        : `句柄 ${decoded.handle} 已失效，请重新 ShellList 枚举后重试。`;
+      return {
+        errorResult: {
+          protocolVersion: 1,
+          status: 'error',
+          output: '',
+          data: { handle: decoded.handle, nextAction: { kind: 'none', tool: null, args: null, resubmitAllowed: false, hint: message } },
+          error: { code: 'INVALID_ARGUMENT', message, retryable: false },
+          meta: { complete: true },
+        },
+      };
+    }
+    return { decoded: { ...decoded, handle: res.handle } };
+  };
   /** 校验 controller 具备所需方法。 */
   const need = (name) => {
     if (typeof controller[name] !== 'function') {
@@ -238,14 +346,31 @@ function createShellAdapters(controller) {
       resultKind: 'protocol-v1',
       decode: decodeShellAwaitArgs,
       async execute(decoded, context) {
-        return bridge('awaitTask', decoded, context);
+        const resolved = resolveAliasOrError(decoded, 'ShellAwait');
+        if (resolved.errorResult) return resolved.errorResult;
+        return bridge('awaitTask', resolved.decoded, context);
       },
     },
     ShellKill: {
       resultKind: 'protocol-v1',
       decode: decodeShellKillArgs,
       async execute(decoded, context) {
-        return bridge('kill', decoded, context);
+        const resolved = resolveAliasOrError(decoded, 'ShellKill');
+        if (resolved.errorResult) return resolved.errorResult;
+        return bridge('kill', resolved.decoded, context);
+      },
+    },
+    ShellList: {
+      resultKind: 'protocol-v1',
+      decode: decodeShellListArgs,
+      async execute(decoded, context) {
+        if (typeof controller.listTasks !== 'function') {
+          const e = new Error('ShellList: task controller does not implement listTasks().');
+          e.code = 'DEPENDENCY_UNAVAILABLE';
+          throw e;
+        }
+        const raw = await controller.listTasks(decoded, context);
+        return issueListHandleAliases(raw, issueHandleAlias);
       },
     },
   };
@@ -254,9 +379,13 @@ function createShellAdapters(controller) {
 module.exports = {
   DEFAULT_TIMEOUT_SECONDS,
   DEFAULT_QUIET_TIMEOUT_SECONDS,
+  LIST_STATES,
+  LIST_LIMIT_DEFAULT,
+  LIST_LIMIT_MAX,
   decodeShellRunArgs,
   decodeShellAwaitArgs,
   decodeShellKillArgs,
+  decodeShellListArgs,
   decodeTimeoutSeconds,
   createShellAdapters,
 };

@@ -68,6 +68,17 @@ function projectProtocolV1ForAI(receipt, projectionOpts = {}) {
     }
   }
 
+  // ShellList：逐条任务的 handle 必须经 alias-store 签发为 hnd-<8hex> 短别名，
+  // 使返回值可直接传 ShellAwait/ShellKill（adapter 已签发时为幂等 no-op，不重复换绑）。
+  if (receipt.tool === 'ShellList' && headerFields.data && Array.isArray(headerFields.data.tasks)) {
+    const tasks = headerFields.data.tasks.map((task) => (
+      task && typeof task === 'object' && typeof task.handle === 'string' && task.handle
+        ? { ...task, handle: issueHandleAlias(task.handle) }
+        : task
+    ));
+    headerFields = { ...headerFields, data: { ...headerFields.data, tasks } };
+  }
+
   if (headerFields.task && typeof headerFields.task === 'object') {
     const nextTask = projectTaskField(headerFields, {
       receipt,

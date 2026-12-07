@@ -82,6 +82,31 @@ function validateKillArg(args) {
   }
 }
 
+/** ShellList 合法 state 枚举（默认 active）。 */
+const LIST_STATES = Object.freeze(['active', 'terminal', 'all']);
+/** ShellList limit 硬上限；默认 20。 */
+const LIST_LIMIT_MAX = 100;
+
+/**
+ * ShellList 严格参数校验（与 adapter 同口径；controller 防御性再验一次）：
+ *  - state 可选字符串，仅 active|terminal|all；其余（含非字符串）INVALID_ARGUMENT。
+ *  - limit 可选**安全正整数 number**（1..100）；小数、字符串数字、布尔、越界一律 INVALID_ARGUMENT。
+ */
+function validateListArgs(args) {
+  if (!isPlainObject(args)) throw errWith('INVALID_ARGUMENT', 'args must be an object');
+  if (args.state !== undefined) {
+    if (typeof args.state !== 'string' || !LIST_STATES.includes(args.state)) {
+      throw errWith('INVALID_ARGUMENT', `field "state" must be one of ${LIST_STATES.join('|')}`);
+    }
+  }
+  if (args.limit !== undefined) {
+    if (typeof args.limit !== 'number' || !Number.isSafeInteger(args.limit)
+        || args.limit < 1 || args.limit > LIST_LIMIT_MAX) {
+      throw errWith('INVALID_ARGUMENT', `field "limit" must be a safe integer between 1 and ${LIST_LIMIT_MAX}`);
+    }
+  }
+}
+
 module.exports = {
   errWith,
   absPath,
@@ -89,4 +114,7 @@ module.exports = {
   validateRunArgs,
   validateHandleArg,
   validateKillArg,
+  validateListArgs,
+  LIST_STATES,
+  LIST_LIMIT_MAX,
 };

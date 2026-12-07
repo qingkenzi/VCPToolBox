@@ -10,6 +10,7 @@
  *   recordStartOutcome
  *   getTask
  *   listUnresolved（分页）
+ *   listTasks（ShellList：本会话作用域只读枚举）
  *   recordStopRequest
  *   applyEvidence
  *   importReceipt
@@ -283,16 +284,16 @@ function createTaskStore(options = {}) {
      * 持久记录已尝试启动（§6 步骤 3）。
      * @returns {Promise<{changed: boolean, task: object}>}
      */
-    markStartAttempted(handle, { state, startedAt, expectedRevision, patch } = {}) {
-      return guarded(() => call('markStartAttempted', { handle, state, startedAt, expectedRevision, patch }));
+    markStartAttempted(handle, { state, startedAt, expectedRevision, patch, now } = {}) {
+      return guarded(() => call('markStartAttempted', { handle, state, startedAt, expectedRevision, patch, now }));
     },
 
     /**
      * 记录启动结果（§5 start_outcome）。
      * @returns {Promise<{changed: boolean, task: object}>}
      */
-    recordStartOutcome(handle, { startOutcome, systemdInvocationId, state, uncertaintyReason, expectedRevision, patch } = {}) {
-      return guarded(() => call('recordStartOutcome', { handle, startOutcome, systemdInvocationId, state, uncertaintyReason, expectedRevision, patch }));
+    recordStartOutcome(handle, { startOutcome, systemdInvocationId, state, uncertaintyReason, expectedRevision, patch, now } = {}) {
+      return guarded(() => call('recordStartOutcome', { handle, startOutcome, systemdInvocationId, state, uncertaintyReason, expectedRevision, patch, now }));
     },
 
     /** 读取单个任务。 */
@@ -324,14 +325,23 @@ function createTaskStore(options = {}) {
       return guarded(() => call('listUnresolved', { after, afterHandle, limit }));
     },
 
-    /** 记录停止请求（§9）。 */
-    recordStopRequest(handle, { at, stopRequestId, expectedRevision, patch } = {}) {
-      return guarded(() => call('recordStopRequest', { handle, at, stopRequestId, expectedRevision, patch }));
+    /**
+     * ShellList：本会话作用域内的只读任务枚举（v4）。
+     * sessionKey 必须是 sessionScopeHash 派生的 64hex；null/缺省 = 无会话作用域（仅命中 '' 任务）。
+     * @returns {Promise<{state:string, limit:number, tasks:object[]}>}
+     */
+    listTasks({ state, limit, sessionKey = null } = {}) {
+      return guarded(() => call('listTasks', { state, limit, sessionKey }));
     },
 
-    /** 应用 reducer 产出的 patch（单事务，revision+1）。 */
-    applyEvidence(handle, patch, { expectedRevision } = {}) {
-      return guarded(() => call('applyEvidence', { handle, patch, expectedRevision }));
+    /** 记录停止请求（§9）。 */
+    recordStopRequest(handle, { at, stopRequestId, expectedRevision, patch, now } = {}) {
+      return guarded(() => call('recordStopRequest', { handle, at, stopRequestId, expectedRevision, patch, now }));
+    },
+
+    /** 应用 reducer 产出的 patch（单事务，revision+1）。now：同源时钟毫秒值（终态首次落库用）。 */
+    applyEvidence(handle, patch, { expectedRevision, now } = {}) {
+      return guarded(() => call('applyEvidence', { handle, patch, expectedRevision, now }));
     },
 
     /**

@@ -122,7 +122,8 @@ const STOP_DISPATCH_STATE = Object.freeze({
 
 /** 数据合同数值（手册 §5）。 */
 const LIMITS = Object.freeze({
-  SCHEMA_VERSION: 3,
+  // v4（ShellList）：tasks 新增 session_key（会话作用域哈希；''=无作用域，NULL=旧库历史行）。
+  SCHEMA_VERSION: 4,
   REQUEST_FINGERPRINT_VERSION: 1,
   DEFAULT_STOP_GRACE_MS: 5000,
   DEFAULT_RUNTIME_LIMIT_MS: 3600000,

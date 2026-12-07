@@ -16,7 +16,7 @@
  *    否则拒绝注册（避免运行期才暴露的类型歧义）。
  */
 
-const TOOL_NAMES = Object.freeze(['ShellRun', 'ShellAwait', 'ShellKill', 'ReadFile', 'WriteFile', 'EditFile', 'Search']);
+const TOOL_NAMES = Object.freeze(['ShellRun', 'ShellAwait', 'ShellKill', 'ShellList', 'ReadFile', 'WriteFile', 'EditFile', 'Search']);
 const RESULT_KINDS = Object.freeze(['legacy', 'protocol-v1']);
 
 function createRegistry(entries = {}) {

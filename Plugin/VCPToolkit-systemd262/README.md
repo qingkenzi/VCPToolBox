@@ -1,6 +1,6 @@
 # VCPToolkit-systemd262
 
-本人专用的 VCPToolBox 工具插件，提供 **ReadFile、WriteFile、EditFile、Search、ShellRun、ShellAwait、ShellKill** 七个工具。当前插件版本 **0.1.0**；包元数据与 `plugin-manifest.json` 保持一致。
+本人专用的 VCPToolBox 工具插件，提供 **ReadFile、WriteFile、EditFile、Search、ShellRun、ShellAwait、ShellKill、ShellList** 八个工具。当前插件版本 **0.1.0**；包元数据与 `plugin-manifest.json` 保持一致。
 
 这是 **JavaScript 源码 + 配套原生二进制** 的交付，不是全组件可从源码重建的发行版。私人配置按授权保留；请勿直接公开发布。
 
@@ -91,6 +91,9 @@ npm run test:contract  # 冻结的阶段一合同，指向当前源码
   - **跨轮历史对齐与单行紧凑回执**：宿主 `toolExecutor.js` 固化单行紧凑 JSON `[header]` 加零转义 `[output]` 投影（并生成带 6000 字符头尾保护的 `vcpInfoPayload` 供 `streamHandler.js` / `nonStreamHandler.js` 写入历史汇总块，原始 `raw` 审计保持不可变）。按结构化判据省略默认成功态字段、`ReadFile` 文件系统属性与翻页回声、`Search` 默认 `backend` 为 `rg` 与全员已入账的空壳 `evidence[]`、批量满读占位项及空 `[output]` 块；同步消除 `ShellKill` 已确认终止的 `CANCELLED` 误报与分页态 `task.complete`/`meta.complete` 同名对撞，并为 `NOT_FOUND` 补齐近场恢复指引。
   - **游标/句柄短别名与隐式 SHA-256 账本**：宿主维护 `cursorAliasStore`（`cur-<8hex>`）、`handleAliasStore`（活跃任务 `hnd-<8hex>`、终态读尽隐藏）与会话级 `fileHashState`（优先按 `x-vcp-session-id` 请求头隔离，缺失时回退启发式指纹），出站隐藏 64-hex 哈希与 `[FILE_HASH]`，入站自动还原/补全并在失效或未读时 fail-closed 返回 `CURSOR_EXPIRED` / `HANDLE_EXPIRED` / `HASH_STATE_MISSING`；窗口读已由同一次 fd 快照入账全文哈希（不再标 `unpinned`），只有确实拿不到全文哈希的窗口项才标 `unpinned: true`。
   - **历史影子分支退役**：宿主侧移除 `ContinueReceipt` 旁路凭票及 `VCP_262_*` 开关矩阵；插件侧移除 `taskController.legacyShell` 过渡路径与 `VCPToolkitMapEnabled` 符号地图分支，Shell 门禁收敛为 `deterministic` / `gated` 二态。
+- **任务终态时间与只读枚举（2026-12-07 落地）**：
+  - `tasks.finished_at` 修复：任务**首次**进入 `succeeded / failed / cancelled / timed_out` 时，由 store-worker 的统一写库边界用同源时钟（controller 注入的 `clock`，缺省墙钟）写入真实毫秒时间戳，并保证 `finished_at >= created_at`（`started_at` 非空时 `>= started_at`）；重复对账/清理/迟到的终态证据**不会覆写**已有非空 `finished_at`（幂等护栏）。旧库升级前已终态且 `finished_at IS NULL` 的历史行**不补写**（不伪造历史）；这类行在 `ShellList state=terminal` 中省略 `finishedAt` 字段。
+  - 新增 `ShellList` 只读枚举工具：`state=active(默认)|terminal|all`，`limit` **安全正整数** 1..100（默认 20，字符串数字/小数/越界拒绝），按 `createdAt` 倒序返回本会话最近的 N 条任务；状态迁移与 `ShellRun/ShellAwait/ShellKill` 共用同一 `sessionScopeHash` 会话作用域（`tasks.session_key`，Schema v4；旧库平滑升级、历史 NULL 行对任何调用方不可见），无会话调用方只看到无作用域（`''`）任务。每条 `handle` 经 alias-store 签发为 `hnd-<8hex>` 短别名，可直接传给 `ShellAwait/ShellKill`；仅回传 `handle/requestId/state/command(单行截断)/cwd/createdAt/startedAt/finishedAt/exitCode/signal`，不回吐日志正文。Shell 门禁关闭时与其余 Shell 工具一致返回 `DEPENDENCY_UNAVAILABLE`，不影响四个文件工具。
 - 待上游合并 PR `#660` 后，宿主成功与失败两条链路均原生支持标准 `content` 数组；本插件后续可在插件自身封装零转义头体分离视图，无需在宿主维护私有特判。
 
 ## 使用边界

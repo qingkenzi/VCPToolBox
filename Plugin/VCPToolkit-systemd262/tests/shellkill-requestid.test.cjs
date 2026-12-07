@@ -291,9 +291,9 @@ bounded('KILL-REQ-j 旧库（v2 含数据）→v3 迁移：历史 NULL 墓碑仍
 
     const store = createTaskStore({ dataDir: dir, installId: POLICY.installId });
     await store.open();
-    assert.equal((await store.stats()).schemaVersion, 3, 'v2 库必须平滑升级到 v3');
+    assert.equal((await store.stats()).schemaVersion, 4, 'v2 库必须平滑升级到当前 v4');
     const verify = new Database(path.join(dir, 'tasks.db'), { readonly: true });
-    assert.equal(Number(verify.pragma('user_version', { simple: true })), 3, 'DB 头必须为 v3');
+    assert.equal(Number(verify.pragma('user_version', { simple: true })), 4, 'DB 头必须为 v4');
     assert.ok(
       verify.prepare('PRAGMA table_info(task_requests)').all().some((c) => c.name === 'session_key'),
       'v3 必须新增 session_key 列',
@@ -308,7 +308,7 @@ bounded('KILL-REQ-j 旧库（v2 含数据）→v3 迁移：历史 NULL 墓碑仍
     // 重复打开不重复迁移。
     const store2 = createTaskStore({ dataDir: dir, installId: POLICY.installId });
     await store2.open();
-    assert.equal((await store2.stats()).schemaVersion, 3);
+    assert.equal((await store2.stats()).schemaVersion, 4);
     await store2.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -201,7 +201,7 @@ bounded('R10-03 短任务/日志分页/真实宿主超时：handle 可恢复，�
 });
 
 // ───────────────────────── R10-04 ─────────────────────────
-bounded('R10-04 schema 升级（v3）+ 备份/回退演练：备份一致；旧程序拒开新版库；不直接恢复旧库丢活任务', async () => {
+bounded('R10-04 schema 升级（v3+）+ 备份/回退演练：备份一致；旧程序拒开新版库；不直接恢复旧库丢活任务', async () => {
   const ev = [];
   const Database = require(path.join(WORK, 'node_modules', 'better-sqlite3'));
   const dbFile = path.join(DATA_DIR, 'tasks.db');
@@ -221,7 +221,7 @@ bounded('R10-04 schema 升级（v3）+ 备份/回退演练：备份一致；旧�
     const hasReq = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='task_requests'").get();
     ev.push({ case: 'backup', userVersion: v, hasStopDispatch: cols.includes('stop_dispatch_state'), hasRequestTable: !!hasReq });
     db.close();
-    assert.equal(v, 3);
+    assert.ok(v >= 3, `备份库版本必须 >= v3（当前 v4 为合法）：${v}`);
     assert.ok(cols.includes('stop_dispatch_state'));
     assert.ok(hasReq);
   }

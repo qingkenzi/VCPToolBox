@@ -60,15 +60,16 @@ bounded('R05-01 含数据的 v1 临时库→当前版本：老数据保留、新
     assert.equal(t.task.stop_request_id, null, '不得伪造历史 requestId');
     assert.equal(t.task.stop_ack_at, null, '不得伪造历史 ack');
     const stats = await store.stats();
-    assert.equal(stats.schemaVersion, 3);
+    // Schema v4（ShellList）为当前版本；断言与 schema 常量同源，避免再次升级造成假失败。
+    assert.equal(stats.schemaVersion, schema.SCHEMA_VERSION);
     await store.close();
 
     const db = rawDb(dir);
-    assert.equal(Number(db.pragma('user_version', { simple: true })), 3);
+    assert.equal(Number(db.pragma('user_version', { simple: true })), schema.SCHEMA_VERSION);
     // 重复打开不重复迁移（幂等）
     db.close();
     const store2 = await openStore(dir);
-    assert.equal((await store2.stats()).schemaVersion, 3);
+    assert.equal((await store2.stats()).schemaVersion, schema.SCHEMA_VERSION);
     await store2.close();
   } finally { rm(dir); }
 });

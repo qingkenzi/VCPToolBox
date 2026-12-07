@@ -13,7 +13,7 @@
  *  - 新增预期错误码只接受有限集合的受控映射，不把任意异常 message 向外透传。
  */
 
-const SHELL_TOOLS = new Set(['ShellRun', 'ShellAwait', 'ShellKill']);
+const SHELL_TOOLS = new Set(['ShellRun', 'ShellAwait', 'ShellKill', 'ShellList']);
 const { isValidState, isTerminalFinal } = require('./tasks/dto.js');
 
 /**

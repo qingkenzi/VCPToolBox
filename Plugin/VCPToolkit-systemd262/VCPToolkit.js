@@ -4,7 +4,7 @@
  *
  * 目标：模块加载零副作用（不 require 旧的 Kernel/state-store / Kernel/process-tree，
  * 不会在 require 时触发 handle 文件读写或进程扫描）。
- * 七个工具执行器全部惰性 require：只有在对应工具被 route 且真正执行时才 `require`。
+ * 八个工具执行器全部惰性 require：只有在对应工具被 route 且真正执行时才 `require`。
  * ReadFile 路径不触碰旧 state-store（其构造副作用见 Kernel/state-store.js 的 _rehydrate）。
  *
  * 生命周期（返修 R3）：模块实例内只持有一个运行实例与一个初始过程，不在每次 initialize
@@ -284,11 +284,14 @@ function createToolkitInstance(options = {}) {
 
   function buildShellEntries(controller) {
     if (controller && shellGateMode !== 'gated') {
-      const shell = createShellAdapters(controller);
-      return { ShellRun: shell.ShellRun, ShellAwait: shell.ShellAwait, ShellKill: shell.ShellKill };
+      const shell = createShellAdapters(controller, {
+        issueHandleAlias: sessionState.issueHandleAlias,
+        resolveHandleAlias: sessionState.resolveHandleAlias,
+      });
+      return { ShellRun: shell.ShellRun, ShellAwait: shell.ShellAwait, ShellKill: shell.ShellKill, ShellList: shell.ShellList };
     }
     const gated = buildGatedShellEntry();
-    return { ShellRun: gated, ShellAwait: gated, ShellKill: gated };
+    return { ShellRun: gated, ShellAwait: gated, ShellKill: gated, ShellList: gated };
   }
 
   function buildRegistry(controller) {
@@ -303,15 +306,22 @@ function createToolkitInstance(options = {}) {
         (args, ctx) => require(path.join(PLUGIN_DIR, 'tools', 'Search.js')).searchExecute(args, ctx)),
     };
     if (controller) {
-      const shell = (shellGateMode !== 'gated') ? createShellAdapters(controller) : buildShellEntries(null);
+      const shell = (shellGateMode !== 'gated')
+        ? createShellAdapters(controller, {
+          issueHandleAlias: sessionState.issueHandleAlias,
+          resolveHandleAlias: sessionState.resolveHandleAlias,
+        })
+        : buildShellEntries(null);
       entries.ShellRun = withShellGateCheck(shell.ShellRun);
       entries.ShellAwait = withShellGateCheck(shell.ShellAwait);
       entries.ShellKill = withShellGateCheck(shell.ShellKill);
+      entries.ShellList = withShellGateCheck(shell.ShellList);
     } else {
       const shell = buildShellEntries(null);
       entries.ShellRun = shell.ShellRun;
       entries.ShellAwait = shell.ShellAwait;
       entries.ShellKill = shell.ShellKill;
+      entries.ShellList = shell.ShellList;
     }
     return createRegistry(entries);
   }
