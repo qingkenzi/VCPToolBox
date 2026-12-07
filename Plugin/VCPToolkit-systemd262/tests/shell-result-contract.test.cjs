@@ -277,7 +277,7 @@ for (const window of ['partial', 'done']) {
 test('Shell prompt distinguishes task success, output completeness and recovery identity', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'plugin-manifest.json'), 'utf8'));
   const description = manifest.capabilities.invocationCommands[0].description;
-  assert.match(description, /ShellRun 请显式提供 requestId/);
+  assert.match(description, /requestId 可选/);
   assert.match(description, /\[ShellRun \| ShellAwait\]/);
   assert.match(description, /task\.complete.*终态/);
   assert.match(description, /meta\.complete.*完整性/);

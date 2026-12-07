@@ -53,7 +53,7 @@ const { buildTransientSpec, toBusProperties } = require('./spec.js');
 const { reduceTask } = require('./reducer.js');
 const { parseReceiptBytes, identityOf, toEvidence } = require('./receipt.js');
 const { decodeCursor } = require('./cursor.js');
-const { validateRequestId, requestFingerprint } = require('./request.js');
+const { validateRequestId, generateAutoRequestId, requestFingerprint } = require('./request.js');
 const { createCallBudget } = require('../deadline.js');
 const { getDbusCallStats, setDbusCounterEnabled } = require('./systemd-dbus.js');
 const { createWatchLoop } = require('./watch-loop.js');
@@ -781,14 +781,12 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     const waitMs = background || timeoutS <= 0 ? 0 : timeoutS * 1000;
 
     // ── R07：请求键校验（先于任何副作用）──
-    // 有显式 requestId 用它；否则用可信 context.operationId；两者皆无 → INVALID_ARGUMENT，Start=0。
+    // 有显式 requestId 用它；否则用可信 context.operationId；两者皆无 → 服务端生成一次性随机键 auto-<8hex>。
     let requestId;
     try {
       if (typeof args.requestId === 'string') requestId = validateRequestId(args.requestId, { name: 'requestId' });
       else if (context && typeof context.operationId === 'string') requestId = validateRequestId(context.operationId, { name: 'context.operationId' });
-      else {
-        throw errWith('INVALID_ARGUMENT', 'ShellRun: no requestId (explicit "requestId" or trusted context.operationId) provided; refusing to mint an unrecoverable key.');
-      }
+      else requestId = generateAutoRequestId();
     } catch (e) {
       return toErrorResult(e);
     }

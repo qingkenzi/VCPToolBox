@@ -58,19 +58,25 @@ function makeMemoryStore() {
   };
 }
 
-bounded('R07-01 缺/非法键 → INVALID_ARGUMENT 且 Start=0；合法 host.operationId 进入 data.requestId', async () => {
+bounded('R07-01 非法键 → INVALID_ARGUMENT 且 Start=0；无键自动生成一次性 auto-<8hex> 不误复用；合法 host.operationId 进入 data.requestId', async () => {
   const store = makeMemoryStore(); const client = makeClient();
   const ctrl = createTaskController({ store, client, reader: makeReader(), clock: () => Date.now(), policy: POLICY });
   await ctrl.initialize();
-  // 无键
-  const r1 = await ctrl.run({ command: 'echo hi' }, {});
-  assert.equal(r1.status, 'error');
-  assert.equal(r1.error.code, 'INVALID_ARGUMENT');
+  // 非法显式键仍拒绝且 Start=0
+  const rBad = await ctrl.run({ command: 'echo hi', requestId: 'bad key!' }, {});
+  assert.equal(rBad.status, 'error');
+  assert.equal(rBad.error.code, 'INVALID_ARGUMENT');
   assert.equal(client.calls.start, 0);
-  // 非法显式键
-  const r2 = await ctrl.run({ command: 'echo hi', requestId: 'bad key!' }, {});
-  assert.equal(r2.error.code, 'INVALID_ARGUMENT');
-  assert.equal(client.calls.start, 0);
+  // 无键：服务端生成一次性随机键 auto-<8hex>，同命令连续跑两次生成不同键与不同 handle（不复用）
+  const r1a = await ctrl.run({ command: 'echo hi', background: true }, {});
+  const r1b = await ctrl.run({ command: 'echo hi', background: true }, {});
+  assert.equal(r1a.status, 'success', JSON.stringify(r1a));
+  assert.equal(r1b.status, 'success', JSON.stringify(r1b));
+  assert.match(r1a.data.requestId, /^auto-[0-9a-f]{8}$/);
+  assert.match(r1b.data.requestId, /^auto-[0-9a-f]{8}$/);
+  assert.notEqual(r1a.data.requestId, r1b.data.requestId);
+  assert.notEqual(r1a.data.handle, r1b.data.handle);
+  assert.equal(client.calls.start, 2);
   // 合法 host.operationId
   const r3 = await ctrl.run({ command: 'echo hi', background: true }, { operationId: 'op-abc.123' });
   assert.equal(r3.status, 'success', JSON.stringify(r3));

@@ -160,7 +160,7 @@ bounded('R08-00 插件测试不引用插件目录外的路径（纯插件不变�
   assert.deepEqual(hits, [], '插件测试不得 require 插件目录外的绝对路径：' + hits.join('; '));
 });
 
-bounded('R08-10 插件只从可信 context 取 operationId；文件工具不伪造 Shell 恢复键', async () => {
+bounded('R08-10 插件只从可信 context 取 operationId；缺省生成一次性 auto-<8hex> 且忽略未受信任的 args.operationId', async () => {
   const store = makeStore(); const client = makeClient();
   const ctrl = createTaskController({ store, client, reader, clock: () => Date.now(), policy: POLICY });
   await ctrl.initialize();
@@ -170,15 +170,16 @@ bounded('R08-10 插件只从可信 context 取 operationId；文件工具不伪�
   // 可信 context.operationId 作为缺省键
   const r2 = await ctrl.run({ command: 'echo hi', background: true }, { operationId: 'op-1' });
   assert.equal(r2.data.requestId, 'op-1');
-  // 两者皆无 → INVALID_ARGUMENT（不偷偷造不可恢复的键）
-  const r3 = await ctrl.run({ command: 'echo hi', background: true }, {});
-  assert.equal(r3.status, 'error');
-  assert.equal(r3.error.code, 'INVALID_ARGUMENT');
+  // 两者皆无 → 服务端生成一次性 auto-<8hex>，且不得采信 args 中的伪造 operationId
+  const r3 = await ctrl.run({ command: 'echo hi', background: true, operationId: 'untrusted-op' }, {});
+  assert.equal(r3.status, 'success');
+  assert.match(r3.data.requestId, /^auto-[0-9a-f]{8}$/);
+  assert.notEqual(r3.data.requestId, 'untrusted-op');
   await ctrl.shutdown();
 });
 
-// R08-08（纯插件）：显式键与缺省键都必须被 controller 接受且可定位（不得凭空造键）。
-bounded('R08-08 显式键与可信 operationId 都能被接受；缺省且无 operationId 被拒绝', async () => {
+// R08-08（纯插件）：显式键、可信 operationId 与自动生成一次性键均被接受且可定位；非法显式键仍拒绝。
+bounded('R08-08 显式键、可信 operationId 与缺省自动键都能被接受且可定位；非法键被拒绝', async () => {
   const store = makeStore(); const client = makeClient();
   const ctrl = createTaskController({ store, client, reader, clock: () => Date.now(), policy: POLICY });
   await ctrl.initialize();
@@ -187,8 +188,14 @@ bounded('R08-08 显式键与可信 operationId 都能被接受；缺省且无 op
   const b = await ctrl.run({ command: 'echo hi2', background: true }, { operationId: 'op-9' });
   assert.equal(b.status, 'success');
   const c = await ctrl.run({ command: 'echo hi3', background: true }, {});
-  assert.equal(c.status, 'error');
-  assert.equal(c.error.code, 'INVALID_ARGUMENT');
+  assert.equal(c.status, 'success');
+  assert.match(c.data.requestId, /^auto-[0-9a-f]{8}$/);
+  const look = await store.lookupRequest(c.data.requestId);
+  assert.equal(look.kind, 'found');
+  assert.equal(look.handle, c.data.handle);
+  const bad = await ctrl.run({ command: 'echo hi4', background: true, requestId: 'bad key!' }, {});
+  assert.equal(bad.status, 'error');
+  assert.equal(bad.error.code, 'INVALID_ARGUMENT');
   await ctrl.shutdown();
 });
 

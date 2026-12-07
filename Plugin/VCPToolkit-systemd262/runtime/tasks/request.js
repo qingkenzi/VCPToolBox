@@ -13,6 +13,11 @@ const crypto = require('node:crypto');
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
+/** 生成一次性自动请求键（auto-<8hex>），供缺省 requestId 的非幂等短命令使用。 */
+function generateAutoRequestId() {
+  return `auto-${crypto.randomBytes(4).toString('hex')}`;
+}
+
 /** 请求键校验（R07）：非法即 INVALID_ARGUMENT。 */
 function validateRequestId(value, { name = 'requestId' } = {}) {
   if (typeof value !== 'string' || !REQUEST_ID_RE.test(value)) {
@@ -50,4 +55,4 @@ function requestFingerprint(spec) {
   return crypto.createHash('sha256').update(JSON.stringify(tuple)).digest('hex');
 }
 
-module.exports = { validateRequestId, requestFingerprint, REQUEST_ID_RE };
+module.exports = { validateRequestId, generateAutoRequestId, requestFingerprint, REQUEST_ID_RE };
