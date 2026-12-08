@@ -213,25 +213,54 @@ function createResultBuilder({
         };
       }
     }
-    // journald stdout 转发竞态兜底：任务已终结且零记录时，短暂等待后重读一次
+    // T1-1b：journald stdout 转发竞态兜底。
+    // 若已有 receipt_digest，说明 ExecStopPost 的 helper 已在主进程退出后完成双 fsync 物理屏障，
+    // 直接跳过 200ms 盲等；仅在 unit 快照抢先入终态（尚无 receipt）时保留受 budget/signal 约束的短兜底重读。
+    const hasReceiptBarrier = typeof row.receipt_digest === 'string' && row.receipt_digest.length > 0;
     if (
       isTerminalFinal(row.state)
+      && !hasReceiptBarrier
       && win.records === 0
       && !win.readError
       && !win.invocationPending
       && !requestCursor
     ) {
-      await new Promise((r) => { setTimeout(r, 200); });
-      try {
-        win = await readOutputWindow(row, null, tailLines);
-      } catch (e) {
-        if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
-        win = {
-          output: '', cursor: null, limited: false, complete: false,
-          encoding: 'unavailable', records: 0, invocationPending: true,
-          readError: e.code || 'LOG_UNAVAILABLE',
-          cancelled: e.code === 'ABORTED',
-        };
+      const sig = budget && budget.signal ? budget.signal : null;
+      const rem = budget ? Math.floor(budget.remainingMs()) : 200;
+      const retryDelayMs = Math.min(200, Math.max(0, rem));
+      if (retryDelayMs > 0 && !(sig && sig.aborted)) {
+        await new Promise((resolve) => {
+          let done = false;
+          let t = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (t) { clearTimeout(t); t = null; }
+            if (sig && typeof sig.removeEventListener === 'function') {
+              sig.removeEventListener('abort', finish);
+            }
+            resolve();
+          };
+          t = setTimeout(finish, retryDelayMs);
+          if (t && typeof t.unref === 'function') t.unref();
+          if (sig && typeof sig.addEventListener === 'function') {
+            sig.addEventListener('abort', finish, { once: true });
+          }
+        });
+      }
+      if (!(sig && sig.aborted) && (!budget || budget.remainingMs() > 0)) {
+        try {
+          const doRetryRead = () => readOutputWindow(row, null, tailLines);
+          win = budget ? await budget.waitRead(doRetryRead) : await doRetryRead();
+        } catch (e) {
+          if (e.code === 'INVALID_CURSOR' || e.code === 'CURSOR_EXPIRED') throw e;
+          win = {
+            output: '', cursor: null, limited: false, complete: false,
+            encoding: 'unavailable', records: 0, invocationPending: true,
+            readError: e.code || 'LOG_UNAVAILABLE',
+            cancelled: e.code === 'ABORTED',
+          };
+        }
       }
     }
     const terminal = isTerminalFinal(row.state);

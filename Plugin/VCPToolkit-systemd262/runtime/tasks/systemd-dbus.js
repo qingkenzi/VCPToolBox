@@ -112,8 +112,9 @@ function unitObjectPath(unit) {
  *   并留安全余量，**不掩盖真实泄漏**——若监听器持续增长，仍会在超过本阈值时报警。
  */
 const DEFAULT_MAX_CONCURRENT = 16;
+const LISTENERS_PER_TASK = 2; // 前台等待 + 后台 watch-loop 各持 1 枚 JobRemoved 订阅
 const LISTENER_HEADROOM = 4;
-const JOB_REMOVED_MAX_LISTENERS = DEFAULT_MAX_CONCURRENT + LISTENER_HEADROOM;
+const JOB_REMOVED_MAX_LISTENERS = DEFAULT_MAX_CONCURRENT * LISTENERS_PER_TASK + LISTENER_HEADROOM;
 
 function withTimeout(promise, ms, label) {
   let t = null;
