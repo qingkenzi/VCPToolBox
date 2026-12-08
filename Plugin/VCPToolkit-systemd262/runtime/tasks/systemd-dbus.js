@@ -21,7 +21,7 @@
  *   可打印字母数字保留；`_` -> `_5f`；其它字节 -> `_xx`（小写十六进制）。
  *   例：`vcp-g0-x.service` -> `/org/freedesktop/systemd1/unit/vcp_2dg0_2dx_2eservice`
  *
- * 属性读取走 `org.freedesktop.DBus.Properties.Get`（Unit + Service 两接口），
+ * 属性读取优先走 `org.freedesktop.DBus.Properties.GetAll`（Unit + Service 两接口各 1 次；无 GetAll 时回退 Get），
  * 从**单元对象路径**读，不从根对象猜；`LoadState=not-found` 或 NoSuchUnit 时的
  * 默认值不得被当作真实终态（那是 runbook 明确禁止的误读）。
  */
@@ -39,7 +39,7 @@ const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
  * D 批 §3.2 D-Bus 真实总线请求计数（只读埋点）。
  *
  * 与 controller.getClientCallStats() 的区别：后者计的是 **方法调用数**，
- * 一次 inspect 内部会发多条 Properties.Get，故方法数 ≠ 总线请求数。
+ * 一次 inspect 内部会发多条总线请求（GetProxyObject + Properties.GetAll），故方法数 ≠ 总线请求数。
  * 本层直接挂在发送边界（`bus.call` 之前），得到的是 **真实总线往返条数**。
  *
  * 契约：只读内存计数；不进协议结果、不进模型可见输出；无副作用、不改变调用语义。
@@ -220,35 +220,81 @@ class SystemdManager {
     ];
     const missing = [];
 
-    const get = async (iface, name) => {
-      try {
-        noteBusCall(PROPS_IFACE, 'Get');
-        const v = await withTimeout(props.Get(iface, name), this.timeoutMs, `Get(${iface}.${name})`);
-        return v ? v.value : undefined;
-      } catch (e) {
-        missing.push(`${iface}.${name}`);
-        return undefined;
-      }
-    };
-
     // systemd 262+ 接口迁移兼容：ControlGroup / MainPID 已从 Unit 接口移至 Service 接口。
-    // 老版本（≤261）挂在 Unit；新版本在 Unit 上直接 UnknownProperty。
-    // 策略：先试 Unit（老版本零额外请求），失败再回退 Service（新版本），并清掉 Unit 侧 missing 误报。
+    // 老版本（≤261）挂在 Unit；新版本挂在 Service。
     // 该兼容对 cpuMs 活性心跳与 B-5「cgroup 未回收不得宣称 cancelled」护栏均为必需。
     const CROSS_IFACE_PROPS = new Set(['ControlGroup', 'MainPID']);
-    const getUnitProp = async (name) => {
-      const v = await get(UNIT_IFACE, name);
-      if (v !== undefined || !CROSS_IFACE_PROPS.has(name)) return v;
-      const missKey = `${UNIT_IFACE}.${name}`;
-      const idx = missing.indexOf(missKey);
-      if (idx >= 0) missing.splice(idx, 1);
-      return get(SERVICE_IFACE, name);
-    };
+    const unwrapVariant = (v) => (
+      v !== null && typeof v === 'object' && !Buffer.isBuffer(v) && !Array.isArray(v)
+      && !ArrayBuffer.isView(v) && Object.prototype.hasOwnProperty.call(v, 'value')
+        ? v.value
+        : v
+    );
 
-    const reads = [];
-    for (const n of unitProps) reads.push(getUnitProp(n));
-    for (const n of serviceProps) reads.push(get(SERVICE_IFACE, n));
-    const values = await Promise.all(reads);
+    let values;
+    if (typeof props.GetAll === 'function') {
+      // 合并为 2 次并发 Properties.GetAll（Unit + Service），避免 12~14 次逐属性往返。
+      const getAll = async (iface) => {
+        try {
+          noteBusCall(PROPS_IFACE, 'GetAll');
+          const map = await withTimeout(props.GetAll(iface), this.timeoutMs, `GetAll(${iface})`);
+          return (map && typeof map === 'object') ? map : null;
+        } catch {
+          return null;
+        }
+      };
+      const [unitMap, serviceMap] = await Promise.all([
+        getAll(UNIT_IFACE),
+        getAll(SERVICE_IFACE),
+      ]);
+      const pick = (map, iface, name) => {
+        if (map && Object.prototype.hasOwnProperty.call(map, name)) {
+          const v = unwrapVariant(map[name]);
+          if (v !== undefined) return v;
+        }
+        missing.push(`${iface}.${name}`);
+        return undefined;
+      };
+      const pickUnitProp = (name) => {
+        if (unitMap && Object.prototype.hasOwnProperty.call(unitMap, name)) {
+          const v = unwrapVariant(unitMap[name]);
+          if (v !== undefined) return v;
+        }
+        if (CROSS_IFACE_PROPS.has(name)) {
+          return pick(serviceMap, SERVICE_IFACE, name);
+        }
+        missing.push(`${UNIT_IFACE}.${name}`);
+        return undefined;
+      };
+      values = [
+        ...unitProps.map(pickUnitProp),
+        ...serviceProps.map((n) => pick(serviceMap, SERVICE_IFACE, n)),
+      ];
+    } else {
+      // 兼容仅实现 Properties.Get 的单测夹具
+      const get = async (iface, name) => {
+        try {
+          noteBusCall(PROPS_IFACE, 'Get');
+          const v = await withTimeout(props.Get(iface, name), this.timeoutMs, `Get(${iface}.${name})`);
+          return v ? v.value : undefined;
+        } catch {
+          missing.push(`${iface}.${name}`);
+          return undefined;
+        }
+      };
+      const getUnitProp = async (name) => {
+        const v = await get(UNIT_IFACE, name);
+        if (v !== undefined || !CROSS_IFACE_PROPS.has(name)) return v;
+        const missKey = `${UNIT_IFACE}.${name}`;
+        const idx = missing.indexOf(missKey);
+        if (idx >= 0) missing.splice(idx, 1);
+        return get(SERVICE_IFACE, name);
+      };
+      const reads = [];
+      for (const n of unitProps) reads.push(getUnitProp(n));
+      for (const n of serviceProps) reads.push(get(SERVICE_IFACE, n));
+      values = await Promise.all(reads);
+    }
 
     const out = {
       unit: identity.unit,
