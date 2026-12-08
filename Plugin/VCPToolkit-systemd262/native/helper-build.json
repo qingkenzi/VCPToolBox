@@ -1,6 +1,6 @@
 {
   "source": "native/task-helper.c",
-  "source_sha256": "382153058913790d686f1176176904fca04400a546578d041d356c9ce06f0159",
+  "source_sha256": "6006d91bb0f4b0b3536e07f07807d0f4dab732b3e63f47b0712e2e44f3434cec",
   "build_script": "native/build-helper.cjs",
   "build_script_sha256": "430920a6be669dcf46e0519d4ba7b27e6d4ef1ab32a2acdab14647dfa5b2db24",
   "language": "C",
@@ -14,9 +14,9 @@
   "libsystemd_runtime": "/usr/lib/x86_64-linux-gnu/libsystemd.so.0.45.0",
   "pid1_version": "systemd 262 (262)",
   "systemd_pkg_version": "259.5-0ubuntu3.4",
-  "ldd": "linux-vdso.so.1 (0x000070ad1649e000)\n\tlibsystemd.so.0 => /usr/lib/x86_64-linux-gnu/libsystemd.so.0 (0x000070ad16281000)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x000070ad16000000)\n\t/lib64/ld-linux-x86-64.so.2 (0x000070ad164a0000)",
-  "binary_sha256": "35f3c5ccc80751a7c1900193f789e6d6dd2fcafdc6eef7299ee5ca218450162e",
-  "builtAt": "2026-12-07T04:55:55.149Z",
+  "ldd": "linux-vdso.so.1 (0x00007bbd4f07d000)\n\tlibsystemd.so.0 => /usr/lib/x86_64-linux-gnu/libsystemd.so.0 (0x00007bbd4ee60000)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x00007bbd4ec00000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007bbd4f07f000)",
+  "binary_sha256": "5971c3fbc2ebb10e7580f7356aad71ccc445d180526740632fe14f26c72ad615",
+  "builtAt": "2026-12-08T06:01:23.161Z",
   "builtBy_node": "v24.22.3",
   "note": "one C binary with three fixed subcommands (receipt/journal/lock); receipt/journal are short-lived, lock is a resident flock holder driven by stdin EOF/SIGTERM; no interpreter dependency (PATH/shebang 无关)"
 }

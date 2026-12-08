@@ -245,7 +245,9 @@ function projectHeaderData(headerFields, ctx) {
   ) {
     const nextAct = { ...nextData.nextAction };
     delete nextAct.resubmitAllowed;
-    delete nextAct.hint;
+    if (receipt.meta?.partialReason !== 'unknown') {
+      delete nextAct.hint;
+    }
     nextData.nextAction = nextAct;
   } else if (nextData.nextAction && nextData.nextAction.kind === 'none') {
     const nextAct = { ...nextData.nextAction };

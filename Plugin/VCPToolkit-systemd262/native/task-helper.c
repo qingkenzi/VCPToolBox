@@ -1150,6 +1150,27 @@ static void jbuf_add_json_string(jbuf *b, const char *s)
         jbuf_add(b, "\"");
 }
 
+/** 预估 jbuf_add_json_string(s) 写入字节数（含首尾双引号），用于 2MiB 软停批预判。 */
+static size_t json_string_escaped_len(const char *s)
+{
+        size_t len = 2;
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+                switch (*p) {
+                case '"':
+                case '\\':
+                case '\n':
+                case '\r':
+                case '\t':
+                        len += 2;
+                        break;
+                default:
+                        len += (*p < 0x20) ? 6 : 1;
+                        break;
+                }
+        }
+        return len;
+}
+
 typedef struct {
         const char *boot_id, *invocation_id, *unit, *cursor, *journal_dir;
         long limit;
@@ -1431,8 +1452,26 @@ static int run_journal(int argc, char **argv)
                         mlen = n;
                 }
 
-                b64_encode(msg, mlen, b64, sizeof(b64));
                 utf8_ok = is_valid_utf8(msg, mlen);
+                {
+                        /* 字节预算软停批：预估本条 JSON 长度 + 尾行预留（nextJournalCursor + endOfLog）。
+                         * 若 emitted > 0 且写入本条会撞穿 JOURNAL_MAX_OUTPUT，不丢弃已编码记录，
+                         * 直接以当前未消费记录的 jc 作为 nextJournalCursor 软停返回。 */
+                        const size_t b64_len = ((mlen + 2) / 3) * 4;
+                        const size_t jc_json_len = json_string_escaped_len(jc);
+                        const size_t enc_len = utf8_ok ? 4 : 8;
+                        const size_t rec_bytes = (emitted > 0 ? 1 : 0)
+                                + 17 + jc_json_len + 16 + b64_len + 14 + enc_len + 2;
+                        const size_t trailer_reserve = sizeof(next_jc) * 2 + 128;
+                        if (emitted > 0 && ob.len + rec_bytes + trailer_reserve >= ob.cap) {
+                                strcpy(next_jc, jc);
+                                have_next = true;
+                                end_of_log = false;
+                                break;
+                        }
+                }
+
+                b64_encode(msg, mlen, b64, sizeof(b64));
                 if (emitted > 0)
                         jbuf_add(&ob, ",");
                 jbuf_add(&ob, "{\"journalCursor\":");
