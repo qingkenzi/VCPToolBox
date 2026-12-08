@@ -297,6 +297,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     observe: observeHandle,
     subscribe: subscribeForWatch,
     maxPending: Number.isInteger(policy.maxPendingObservations) ? policy.maxPendingObservations : 64,
+    ...(Number.isInteger(policy.watchMaxConcurrent) ? { maxConcurrent: policy.watchMaxConcurrent } : {}),
     onFault: (f) => {
       // 诊断唯一出口：stderr；不进协议结果
       try { process.stderr.write(`[vcp-watch] ${f.kind}${f.handle ? ` ${f.handle}` : ''}${f.error ? `: ${f.error}` : ''}\n`); } catch { /* ignore */ }
@@ -316,16 +317,55 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
   });
   const { finalizeTerminal } = maintenance;
 
-  // ── 等待基础设施（§0.4-4：D-Bus 事件 + 有等待者时共享有界查询；tick 不产生返回边界）──
+  // ── 等待基础设施（§0.4-4：D-Bus/receipt 事件 + 有等待者时共享有界查询；tick 不产生返回边界）──
   const wakeSet = new Set();
+  let wakeSeq = 0;      // T1-1：防止 reconcile 在途期间到达的事件唤醒丢失
   let tickTimer = null;
   let waiters = 0;
   let waitTicksTotal = 0; // n_wait 埋点（机械轮数，内部事件等待不计）
+  let receiptWatcher = null;
 
   function wakeAll() {
+    wakeSeq += 1;
     const rs = [...wakeSet];
     wakeSet.clear();
     for (const r of rs) r();
+  }
+
+  function stopReceiptWatcher() {
+    const w = receiptWatcher;
+    receiptWatcher = null;
+    if (w) {
+      try { w.close(); } catch { /* ignore */ }
+    }
+  }
+
+  /** T1-1：监听 helperReceiptDir 落盘事件，仅用于即时唤醒前后台对账（终态仍由证据判定，轮询兜底）。 */
+  function startReceiptWatcher() {
+    if (closing || receiptWatcher) return;
+    try {
+      const w = fs.watch(policy.helperReceiptDir, { persistent: false }, (_eventType, filename) => {
+        if (closing) return;
+        const name = typeof filename === 'string'
+          ? filename
+          : (Buffer.isBuffer(filename) ? filename.toString('utf8') : '');
+        if (!name) {
+          wakeAll();
+          return;
+        }
+        if (!name.endsWith('.receipt.json')) return;
+        const handle = name.slice(0, -'.receipt.json'.length);
+        if (!handle) return;
+        wakeAll();
+        watchLoop.requestObservation(handle);
+      });
+      if (typeof w.unref === 'function') w.unref();
+      w.on('error', () => { stopReceiptWatcher(); });
+      receiptWatcher = w;
+    } catch {
+      // inotify 不可用/配额不足时静默降级，D-Bus 订阅与轮询兜底仍在
+      receiptWatcher = null;
+    }
   }
   function nextWake() {
     return new Promise((resolve) => { wakeSet.add(resolve); });
@@ -589,6 +629,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       : null;
     try {
       for (;;) {
+        const seqBefore = wakeSeq;
         let row;
         try {
           row = await reconcile(handle, deadline);
@@ -601,12 +642,19 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
         if (closing) return { row, outcome: 'closing', ticks: waitTicksTotal - entryTicks };
         if (signal && signal.aborted) return { row, outcome: 'aborted', ticks: waitTicksTotal - entryTicks };
         if (monotonicNow() >= deadline) return { row, outcome: 'timeout', ticks: waitTicksTotal - entryTicks };
+        // T1-1：若 reconcile 在途期间收到新唤醒信号（receipt / D-Bus），不进入睡眠，立即补对账一次
+        if (wakeSeq !== seqBefore) continue;
         const remaining = Math.max(1, deadline - monotonicNow());
-        await Promise.race([
-          nextWake(),
-          new Promise((resolve) => { const t = setTimeout(resolve, remaining); if (t.unref) t.unref(); }),
-          aborted,
-        ].filter(Boolean));
+        let waitTimer = null;
+        try {
+          await Promise.race([
+            nextWake(),
+            new Promise((resolve) => { waitTimer = setTimeout(resolve, remaining); if (waitTimer.unref) waitTimer.unref(); }),
+            aborted,
+          ].filter(Boolean));
+        } finally {
+          if (waitTimer) clearTimeout(waitTimer);
+        }
       }
     } finally {
       if (onAbort && signal && typeof signal.removeEventListener === 'function') {
@@ -724,6 +772,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
       setPhase('run');                  // D 批 §3.2：业务阶段计费起点
       ready = true;
       watchLoop.start();                // R06：显式启动自主观察泵
+      startReceiptWatcher();            // T1-1：receipt 落盘事件即时唤醒前后台
       maintenance.scheduleExpirySweep(); // W2（Nova 改进）：启动到期清扫（unref 计时器）
       return { bootId, probe, recovery: report };
     })().catch((e) => {
@@ -752,6 +801,7 @@ function createTaskController({ store, client, reader, clock, monotoncNowSelf, m
     if (beginShutdownPromise) return beginShutdownPromise;
     closing = true;               // 单向：立即停止受理
     maintenance.cancel();         // D-① + W2：取消清理链并停止到期清扫
+    stopReceiptWatcher();         // T1-1：释放 receipt 目录监听句柄
     watchLoop.beginWatchShutdown(); // R06：停止新观察、取消 timer/订阅
     wakeAll();                    // 唤醒/结束已有等待
     beginShutdownPromise = Promise.resolve({ closing: true });

@@ -29,11 +29,15 @@ function createWatchLoop(options = {}) {
   const timers = options.timers || { setTimeout, clearTimeout };
   const onFault = typeof options.onFault === 'function' ? options.onFault : () => {};
   const maxPending = clampPending(options.maxPending);
+  const maxConcurrent = Number.isInteger(options.maxConcurrent) && options.maxConcurrent >= 1
+    ? Math.min(options.maxConcurrent, 32)
+    : MAX_CONCURRENT;
 
   // handle -> { unsub:Function|null, lastRun:number, failures:number }
   const registry = new Map();
-  const inFlight = new Set();   // 正在 observe 的 handle（去重）
-  const queue = [];             // 待观察 handle（有界）
+  const inFlight = new Set();     // 正在 observe 的 handle（去重）
+  const pendingRerun = new Set(); // 在途期间收到新事件，收尾后补跑一次（去重，不并发）
+  const queue = [];               // 待观察 handle（有界）
   // DR-02：显式停止过的 handle（防迟到事件复活），有界 FIFO（不随历史任务数无界增长）。
   const STOPPED_CAP = 4096;
   const stopped = {
@@ -50,6 +54,8 @@ function createWatchLoop(options = {}) {
   let started = false;
   let shuttingDown = false;
   let timer = null;
+  let timerDueAt = null;        // 当前唯一 timer 的预计触发单调时刻（用于更早请求抢占）
+  let lastReseedAt = 0;         // 上次周期 reseed 时刻（防止高频单点事件饿死其他 handle）
   let generation = 0;           // 关闭代际：迟到回调按此失效
   let consecutiveFailures = 0;
 
@@ -88,7 +94,16 @@ function createWatchLoop(options = {}) {
 
   function enqueue(handle) {
     if (shuttingDown) return;
-    if (inFlight.has(handle) || queue.includes(handle)) return; // 去重
+    if (!registry.has(handle) || stopped.has(handle)) return;
+    if (inFlight.has(handle)) {
+      // T1-1：在途期间收到新事件，记脏以便本轮结束后立即补跑一次，避免白等 300ms 周期
+      pendingRerun.add(handle);
+      return;
+    }
+    if (queue.includes(handle)) {
+      schedule(0);
+      return;
+    }
     if (queue.length >= maxPending) {
       onFault({ kind: 'pending_overflow', handle, maxPending });
       return;
@@ -126,19 +141,34 @@ function createWatchLoop(options = {}) {
     }
     registry.delete(handle);
     inFlight.delete(handle);
+    pendingRerun.delete(handle);
     const i = queue.indexOf(handle);
     if (i >= 0) queue.splice(i, 1);
   }
 
   function schedule(delayMs) {
     if (shuttingDown) return;
-    if (timer) return; // 单个一次性 timer
-    const delay = delayMs === undefined ? nextInterval() : delayMs;
+    const delay = delayMs === undefined ? nextInterval() : Math.max(0, delayMs);
+    const dueAt = monotonicNow() + delay;
+    if (timer) {
+      // T1-1：保持单 timer 纪律；仅当新请求更早（如事件触发 schedule(0) 抢占 300ms 周期）时取消重排
+      if (timerDueAt !== null && dueAt >= timerDueAt) return;
+      timers.clearTimeout(timer);
+      timer = null;
+      timerDueAt = null;
+    }
+    timerDueAt = dueAt;
     const gen = generation;
+    const isPeriodic = delayMs === undefined;
     timer = timers.setTimeout(() => {
       timer = null;
+      timerDueAt = null;
       if (gen !== generation) return;
-      reseed();
+      const nowMs = monotonicNow();
+      if (isPeriodic || (nowMs - lastReseedAt >= nextInterval())) {
+        lastReseedAt = nowMs;
+        reseed();
+      }
       void pump();
     }, delay);
     if (timer && typeof timer.unref === 'function') timer.unref();
@@ -163,7 +193,7 @@ function createWatchLoop(options = {}) {
 
   async function pump() {
     if (shuttingDown) return;
-    while (running < MAX_CONCURRENT && queue.length > 0) {
+    while (running < maxConcurrent && queue.length > 0) {
       const handle = queue.shift();
       if (!registry.has(handle) || inFlight.has(handle)) continue;
       inFlight.add(handle);
@@ -180,15 +210,28 @@ function createWatchLoop(options = {}) {
         .finally(() => {
           running -= 1;
           inFlight.delete(handle);
+          const needsRerun = pendingRerun.delete(handle);
           if (gen === generation && !shuttingDown) {
             const entry = registry.get(handle);
             if (entry) { entry.lastRun = monotonicNow(); }
-            schedule();
+            if (needsRerun && registry.has(handle) && !stopped.has(handle) && !queue.includes(handle)) {
+              if (queue.length < maxPending) {
+                queue.push(handle);
+              } else {
+                onFault({ kind: 'pending_overflow', handle, maxPending });
+              }
+            }
+            // T1-1：槽位释放后若队列非空，立即 schedule(0) 续排，不再空等 300ms
+            if (queue.length > 0) {
+              schedule(0);
+            } else if (running === 0 && registry.size > 0) {
+              schedule();
+            }
           }
         });
     }
     // 队列还有但并发已满：由 finally 续排；队列空且无在途 → 安排下个周期
-    if (queue.length > 0 && running < MAX_CONCURRENT) schedule(0);
+    if (queue.length > 0 && running < maxConcurrent) schedule(0);
     else if (running === 0 && !timer && !shuttingDown && registry.size > 0) schedule();
   }
 
@@ -206,7 +249,9 @@ function createWatchLoop(options = {}) {
     shuttingDown = true;
     generation += 1; // 迟到回调失效
     stopped.clear();
+    pendingRerun.clear();
     if (timer) { timers.clearTimeout(timer); timer = null; }
+    timerDueAt = null;
     queue.length = 0;
     for (const [handle, entry] of registry) {
       if (typeof entry.unsub === 'function') { try { entry.unsub(); } catch { /* ignore */ } }
